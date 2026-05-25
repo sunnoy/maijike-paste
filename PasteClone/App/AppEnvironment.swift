@@ -20,6 +20,7 @@ final class AppEnvironment {
     let stackInterceptor: CommandVInterceptor
     let storeChange: StoreChangePublisher
     let hudViewModel: HUDViewModel
+    let autoBackup: AutoBackupCoordinator
 
     init() {
         let container = SharedModelContainer.shared
@@ -98,6 +99,8 @@ final class AppEnvironment {
         watcher.stackHandler = { [weak stack] item in
             stack?.append(item)
         }
+
+        self.autoBackup = AutoBackupCoordinator(context: context)
     }
 
     func bootstrap() {
@@ -107,6 +110,7 @@ final class AppEnvironment {
         // 不主动 prompt 系统对话框 —— 已授权用户每次启动都被打扰；
         // 未授权时由 Onboarding / Settings 里的入口引导用户主动开启。
         HistoryPruner.prune(context: context)
+        autoBackup.start()
 
         // 调试入口：外部可通过 distributed notification 唤起 HUD
         DistributedNotificationCenter.default().addObserver(

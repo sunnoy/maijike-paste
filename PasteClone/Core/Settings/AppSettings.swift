@@ -19,6 +19,11 @@ final class AppSettings: ObservableObject {
     @Published var historyForever: Bool
     @Published var historyRetentionDays: Int
     @Published var compactMode: Bool
+    @Published var autoBackupEnabled: Bool
+    @Published var autoBackupFolder: URL?
+    @Published var autoBackupIntervalHours: Int
+    @Published var autoBackupKeepCount: Int
+    @Published var autoBackupLastAt: Date?
 
     enum PasteDestination: String, CaseIterable {
         case activeApp = "active-app"
@@ -37,6 +42,11 @@ final class AppSettings: ObservableObject {
         static let historyRetentionDays = "historyRetentionDays"
         static let launchAtLogin = "launchAtLogin"
         static let compactMode = "compactMode"
+        static let autoBackupEnabled = "autoBackupEnabled"
+        static let autoBackupFolder = "autoBackupFolderPath"
+        static let autoBackupIntervalHours = "autoBackupIntervalHours"
+        static let autoBackupKeepCount = "autoBackupKeepCount"
+        static let autoBackupLastAt = "autoBackupLastAt"
     }
 
     private var observers: [NSObjectProtocol] = []
@@ -53,7 +63,10 @@ final class AppSettings: ObservableObject {
             Keys.historyForever: false,
             Keys.historyRetentionDays: 30,
             Keys.launchAtLogin: false,
-            Keys.compactMode: false
+            Keys.compactMode: false,
+            Keys.autoBackupEnabled: false,
+            Keys.autoBackupIntervalHours: 6,
+            Keys.autoBackupKeepCount: 7
         ])
 
         self.pasteDestination = PasteDestination(rawValue: d.string(forKey: Keys.pasteDestination) ?? "active-app") ?? .activeApp
@@ -64,6 +77,11 @@ final class AppSettings: ObservableObject {
         self.historyForever = d.bool(forKey: Keys.historyForever)
         self.historyRetentionDays = d.integer(forKey: Keys.historyRetentionDays)
         self.compactMode = d.bool(forKey: Keys.compactMode)
+        self.autoBackupEnabled = d.bool(forKey: Keys.autoBackupEnabled)
+        self.autoBackupFolder = (d.string(forKey: Keys.autoBackupFolder)).flatMap { URL(fileURLWithPath: $0) }
+        self.autoBackupIntervalHours = max(1, d.integer(forKey: Keys.autoBackupIntervalHours))
+        self.autoBackupKeepCount = max(1, d.integer(forKey: Keys.autoBackupKeepCount))
+        self.autoBackupLastAt = d.object(forKey: Keys.autoBackupLastAt) as? Date
 
         // Mirror writes from SwiftUI AppStorage back into @Published streams.
         observe(Keys.pasteDestination) { [weak self] in
@@ -80,6 +98,20 @@ final class AppSettings: ObservableObject {
             self?.historyRetentionDays = UserDefaults.standard.integer(forKey: Keys.historyRetentionDays)
         }
         observe(Keys.compactMode) { [weak self] in self?.compactMode = UserDefaults.standard.bool(forKey: Keys.compactMode) }
+        observe(Keys.autoBackupEnabled) { [weak self] in self?.autoBackupEnabled = UserDefaults.standard.bool(forKey: Keys.autoBackupEnabled) }
+        observe(Keys.autoBackupFolder) { [weak self] in
+            let raw = UserDefaults.standard.string(forKey: Keys.autoBackupFolder)
+            self?.autoBackupFolder = raw.flatMap { URL(fileURLWithPath: $0) }
+        }
+        observe(Keys.autoBackupIntervalHours) { [weak self] in
+            self?.autoBackupIntervalHours = max(1, UserDefaults.standard.integer(forKey: Keys.autoBackupIntervalHours))
+        }
+        observe(Keys.autoBackupKeepCount) { [weak self] in
+            self?.autoBackupKeepCount = max(1, UserDefaults.standard.integer(forKey: Keys.autoBackupKeepCount))
+        }
+        observe(Keys.autoBackupLastAt) { [weak self] in
+            self?.autoBackupLastAt = UserDefaults.standard.object(forKey: Keys.autoBackupLastAt) as? Date
+        }
         observe(Keys.launchAtLogin) {
             let on = UserDefaults.standard.bool(forKey: Keys.launchAtLogin)
             try? LoginItem.setEnabled(on)
@@ -117,5 +149,17 @@ final class AppSettings: ObservableObject {
     func playErrorSound() {
         guard soundEffects else { return }
         NSSound(named: "Funk")?.play()
+    }
+
+    /// 持久化自动备份目录(普通 path,sandbox 关时可直接用)
+    func setAutoBackupFolder(_ url: URL?) {
+        UserDefaults.standard.set(url?.path, forKey: Keys.autoBackupFolder)
+        autoBackupFolder = url
+    }
+
+    /// 记录最近一次成功备份时间
+    func recordAutoBackup(at date: Date) {
+        UserDefaults.standard.set(date, forKey: Keys.autoBackupLastAt)
+        autoBackupLastAt = date
     }
 }

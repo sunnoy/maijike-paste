@@ -188,6 +188,10 @@ private struct HistoryPane: View {
     var environment: AppEnvironment
     @AppStorage("historyRetentionDays") private var retentionDays: Int = 30
     @AppStorage("historyForever") private var forever: Bool = false
+    @AppStorage("autoBackupEnabled") private var autoBackupEnabled: Bool = false
+    @AppStorage("autoBackupIntervalHours") private var autoBackupIntervalHours: Int = 6
+    @AppStorage("autoBackupKeepCount") private var autoBackupKeepCount: Int = 7
+    @ObservedObject private var settings = AppSettings.shared
     @State private var ioMessage: String?
 
     var body: some View {
@@ -215,6 +219,52 @@ private struct HistoryPane: View {
                 if let ioMessage {
                     Text(ioMessage).font(.caption).foregroundStyle(.secondary)
                 }
+            }
+
+            Section("Auto Backup") {
+                Toggle("Enable auto backup", isOn: $autoBackupEnabled)
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Folder")
+                    Spacer()
+                    Text(settings.autoBackupFolder?.path ?? "Not selected")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                    Button("Choose…") { chooseFolder() }
+                }
+
+                if autoBackupEnabled {
+                    Picker("Every", selection: $autoBackupIntervalHours) {
+                        Text("1 hour").tag(1)
+                        Text("3 hours").tag(3)
+                        Text("6 hours").tag(6)
+                        Text("12 hours").tag(12)
+                        Text("24 hours").tag(24)
+                    }
+                    .pickerStyle(.menu)
+
+                    Picker("Keep last", selection: $autoBackupKeepCount) {
+                        Text("3 copies").tag(3)
+                        Text("7 copies").tag(7)
+                        Text("14 copies").tag(14)
+                        Text("30 copies").tag(30)
+                    }
+                    .pickerStyle(.menu)
+
+                    HStack {
+                        Button("Backup Now") { backupNow() }
+                            .disabled(settings.autoBackupFolder == nil)
+                        Spacer()
+                        if let last = settings.autoBackupLastAt {
+                            Text("Last: \(last.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Text("Tip: pick a folder inside OneDrive / iCloud Drive / Dropbox so your cloud client syncs the JSON to other machines. Then on the other Mac use Import Backup to restore.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -247,6 +297,30 @@ private struct HistoryPane: View {
             ioMessage = "Imported successfully"
         } catch {
             ioMessage = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Pick a folder. Files inside OneDrive / iCloud Drive / Dropbox will auto-sync to other machines."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        settings.setAutoBackupFolder(url)
+        ioMessage = "Backup folder set to \(url.path)"
+    }
+
+    private func backupNow() {
+        Task { @MainActor in
+            let result = await environment.autoBackup.runBackupNow()
+            switch result {
+            case .success(let url):
+                ioMessage = "Backed up to \(url.lastPathComponent)"
+            case .failure(let err):
+                ioMessage = "Backup failed: \(err.localizedDescription)"
+            }
         }
     }
 }
