@@ -1,0 +1,92 @@
+import Foundation
+import SwiftData
+
+@Model
+final class ClipboardItem {
+    // CloudKit Mirroring 要求：no .unique、所有非可选字段必须有默认值、关系必须可选+有 inverse
+    var id: UUID = UUID()
+    var createdAt: Date = Date.distantPast
+    var lastUsedAt: Date = Date.distantPast
+    var sourceBundleID: String?
+    var sourceAppName: String?
+    var kindsRaw: [String] = []
+    var preview: String = ""
+    var plainText: String?
+    var rtfData: Data?
+    var htmlData: Data?
+    var imageData: Data?
+    @Attribute(.externalStorage) var imageFullData: Data?
+    var imageText: String?
+    @Attribute(.externalStorage) var rawPasteboardItems: Data?
+    var fileBookmarks: [Data] = []
+    var webURLString: String?
+    var colorHex: String?
+    var contentHash: String = ""
+    var isFavorite: Bool = false
+    var pinboard: Pinboard?
+    @Relationship(inverse: \Device.items) var device: Device?
+    var displayOrderInPinboard: Int?
+
+    init(
+        id: UUID = UUID(),
+        createdAt: Date = .now,
+        lastUsedAt: Date = .now,
+        sourceBundleID: String? = nil,
+        sourceAppName: String? = nil,
+        kinds: Set<ClipboardKind> = [],
+        preview: String = "",
+        plainText: String? = nil,
+        rtfData: Data? = nil,
+        htmlData: Data? = nil,
+        imageData: Data? = nil,
+        imageFullData: Data? = nil,
+        imageText: String? = nil,
+        rawPasteboardItems: Data? = nil,
+        fileBookmarks: [Data] = [],
+        webURLString: String? = nil,
+        colorHex: String? = nil,
+        contentHash: String = "",
+        isFavorite: Bool = false,
+        pinboard: Pinboard? = nil,
+        device: Device? = nil,
+        displayOrderInPinboard: Int? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.lastUsedAt = lastUsedAt
+        self.sourceBundleID = sourceBundleID
+        self.sourceAppName = sourceAppName
+        self.kindsRaw = kinds.map(\.rawValue)
+        self.preview = preview
+        self.plainText = plainText
+        self.rtfData = rtfData
+        self.htmlData = htmlData
+        self.imageData = imageData
+        self.imageFullData = imageFullData
+        self.imageText = imageText
+        self.rawPasteboardItems = rawPasteboardItems
+        self.fileBookmarks = fileBookmarks
+        self.webURLString = webURLString
+        self.colorHex = colorHex
+        self.contentHash = contentHash
+        self.isFavorite = isFavorite
+        self.pinboard = pinboard
+        self.device = device
+        self.displayOrderInPinboard = displayOrderInPinboard
+    }
+
+    var kinds: Set<ClipboardKind> {
+        get { Set(kindsRaw.compactMap(ClipboardKind.init(rawValue:))) }
+        set { kindsRaw = newValue.map(\.rawValue) }
+    }
+
+    var primaryKind: ClipboardKind {
+        if kinds.contains(.image) { return .image }
+        if kinds.contains(.file) { return .file }
+        if kinds.contains(.link) { return .link }
+        if kinds.contains(.color) { return .color }
+        if kinds.contains(.richText) { return .richText }
+        if kinds.contains(.html) { return .html }
+        return .text
+    }
+}

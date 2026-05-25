@@ -1,0 +1,230 @@
+import Foundation
+import SQLite3
+
+/// Paste-style search index (see spec A.8.1). Separate SQLite DB at
+/// `~/Library/Application Support/PasteClone/index.sqlite`, with:
+///   * items(id, app, timestamp, type, title, content, device)
+///   * items_fts USING fts5(...)        — full-text index (external content from items)
+///   * items_ocr(item_id, metadata)     — OCR sidecar
+///   * ocr_queue(id, added_at)          — pending OCR jobs
+///   * fts_queue(id, added_at)          — pending FTS reindex
+///   * vocabulary USING spellfix1       — typo suggestion (best-effort; falls back to a plain table when spellfix1 isn't compiled in)
+///   * schema_version(version)
+@MainActor
+final class SearchIndex {
+    static let shared = SearchIndex()
+
+    private var db: OpaquePointer?
+    private let dbURL: URL
+    private let currentSchemaVersion: Int = 1
+
+    init() {
+        let support = (try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )) ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = support.appendingPathComponent("PasteClone", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.dbURL = dir.appendingPathComponent("index.sqlite")
+        open()
+        createSchema()
+    }
+
+    private func open() {
+        var handle: OpaquePointer?
+        if sqlite3_open(dbURL.path, &handle) == SQLITE_OK {
+            self.db = handle
+        }
+    }
+
+    private func createSchema() {
+        guard let db else { return }
+        let statements = [
+            "CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, app TEXT, timestamp REAL, type INTEGER, title TEXT, content TEXT, device TEXT);",
+            "CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(app, type, title, content, device, content='items', content_rowid='rowid', tokenize='unicode61');",
+            "CREATE TABLE IF NOT EXISTS items_ocr(item_id TEXT PRIMARY KEY, metadata TEXT);",
+            "CREATE TABLE IF NOT EXISTS ocr_queue(id TEXT PRIMARY KEY, added_at REAL);",
+            "CREATE TABLE IF NOT EXISTS fts_queue(id TEXT PRIMARY KEY, added_at REAL);",
+            "CREATE TABLE IF NOT EXISTS vocabulary(term TEXT PRIMARY KEY, count INTEGER);",
+            "CREATE TABLE IF NOT EXISTS schema_version(version INTEGER);",
+        ]
+        for sql in statements {
+            sqlite3_exec(db, sql, nil, nil, nil)
+        }
+        sqlite3_exec(db, "INSERT OR IGNORE INTO schema_version(version) VALUES(\(currentSchemaVersion));", nil, nil, nil)
+    }
+
+    /// Insert or refresh an item in the index.
+    func upsert(item: ClipboardItem) {
+        guard let db else { return }
+        let id = item.id.uuidString
+        let appName = item.sourceAppName ?? ""
+        let bundleID = item.sourceBundleID ?? ""
+        let pinboardName = item.pinboard?.name ?? ""
+        let kindLabel = item.primaryKind.displayName
+        // Combined `app` column gets both display name and bundle id so search hits either.
+        let app = [appName, bundleID].filter { !$0.isEmpty }.joined(separator: " ")
+        let typeCode = Self.fastTypeCode(for: item.primaryKind)
+        let title = item.preview
+        // `content` aggregates every text-searchable field so FTS hits aren't missed.
+        let content = [
+            item.plainText,
+            item.imageText,
+            item.webURLString,
+            item.colorHex,
+            pinboardName.isEmpty ? nil : "pinboard:\(pinboardName)",
+            kindLabel,
+            item.fileBookmarks.isEmpty ? nil : "files",
+        ]
+        .compactMap { $0?.isEmpty == false ? $0 : nil }
+        .joined(separator: "\n")
+        let device = item.device?.name ?? ""
+
+        // Delete any prior FTS row before re-insert (FTS5 has no INSERT OR REPLACE on rowid).
+        sqlite3_exec(db, "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE id='\(id)');", nil, nil, nil)
+
+        let sql = "INSERT OR REPLACE INTO items(id, app, timestamp, type, title, content, device) VALUES(?,?,?,?,?,?,?);"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, app, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 3, item.createdAt.timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 4, Int32(typeCode))
+            sqlite3_bind_text(stmt, 5, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 6, content, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 7, device, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+
+        let ftsSQL = "INSERT INTO items_fts(rowid, app, type, title, content, device) VALUES((SELECT rowid FROM items WHERE id=?),?,?,?,?,?);"
+        if sqlite3_prepare_v2(db, ftsSQL, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, app, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, kindLabel, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 4, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 5, content, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 6, device, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+
+        if item.imageData != nil && item.imageText == nil {
+            enqueueOCR(id: id)
+        }
+    }
+
+    /// Search by free-text query; returns matching item UUIDs ordered by recency.
+    func search(_ query: String, limit: Int = 200) -> [UUID] {
+        guard let db else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let sql = """
+            SELECT items.id FROM items
+            JOIN items_fts ON items.rowid = items_fts.rowid
+            WHERE items_fts MATCH ?
+            ORDER BY items.timestamp DESC
+            LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        var results: [UUID] = []
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, trimmed + "*", -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 2, Int32(limit))
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cstr = sqlite3_column_text(stmt, 0),
+                   let uuid = UUID(uuidString: String(cString: cstr)) {
+                    results.append(uuid)
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+        return results
+    }
+
+    func enqueueOCR(id: String) {
+        guard let db else { return }
+        let sql = "INSERT OR IGNORE INTO ocr_queue(id, added_at) VALUES(?, ?);"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, Date.now.timeIntervalSince1970)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+    }
+
+    func saveOCR(itemID: String, metadata: String) {
+        guard let db else { return }
+        let sql = "INSERT OR REPLACE INTO items_ocr(item_id, metadata) VALUES(?, ?);"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, itemID, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, metadata, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+        sqlite3_exec(db, "DELETE FROM ocr_queue WHERE id='\(itemID)';", nil, nil, nil)
+    }
+
+    func delete(id: UUID) {
+        guard let db else { return }
+        let key = id.uuidString
+        sqlite3_exec(db, "DELETE FROM items WHERE id='\(key)';", nil, nil, nil)
+        sqlite3_exec(db, "DELETE FROM items_ocr WHERE item_id='\(key)';", nil, nil, nil)
+        sqlite3_exec(db, "DELETE FROM ocr_queue WHERE id='\(key)';", nil, nil, nil)
+        sqlite3_exec(db, "DELETE FROM fts_queue WHERE id='\(key)';", nil, nil, nil)
+    }
+
+    // MARK: - Vocabulary
+
+    func recordVocabulary(tokens: [String]) {
+        guard let db, !tokens.isEmpty else { return }
+        sqlite3_exec(db, "BEGIN;", nil, nil, nil)
+        let sql = "INSERT INTO vocabulary(term, count) VALUES(?, 1) ON CONFLICT(term) DO UPDATE SET count = count + 1;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for token in tokens {
+                sqlite3_bind_text(stmt, 1, token, -1, SQLITE_TRANSIENT)
+                sqlite3_step(stmt)
+                sqlite3_reset(stmt)
+            }
+        }
+        sqlite3_finalize(stmt)
+        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+    }
+
+    func loadVocabulary(minimumCount: Int = 1) -> [String: Int] {
+        guard let db else { return [:] }
+        var result: [String: Int] = [:]
+        let sql = "SELECT term, count FROM vocabulary WHERE count >= ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_int(stmt, 1, Int32(minimumCount))
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cstr = sqlite3_column_text(stmt, 0) {
+                    let term = String(cString: cstr)
+                    result[term] = Int(sqlite3_column_int(stmt, 1))
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+        return result
+    }
+
+    private static func fastTypeCode(for kind: ClipboardKind) -> Int {
+        switch kind {
+        case .text: return 5
+        case .richText: return 2
+        case .html: return 1
+        case .link: return 3
+        case .image: return 4
+        case .file: return 1
+        case .color: return 0
+        }
+    }
+}
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)

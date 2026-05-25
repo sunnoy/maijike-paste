@@ -1,0 +1,103 @@
+import AppKit
+import Foundation
+import Combine
+import ServiceManagement
+
+/// Centralized observable for global behavior toggles that runtime code reads.
+/// Bridges AppStorage values consumed by SwiftUI Settings into Combine `@Published`
+/// streams that imperative code (Paster, StatusBarController, ClipboardWatcher) can
+/// observe without re-querying UserDefaults each call.
+@MainActor
+final class AppSettings: ObservableObject {
+    static let shared = AppSettings()
+
+    @Published var pasteDestination: PasteDestination
+    @Published var alwaysPlainText: Bool
+    @Published var soundEffects: Bool
+    @Published var showMenuBar: Bool
+    @Published var runInBackground: Bool
+    @Published var historyForever: Bool
+    @Published var historyRetentionDays: Int
+    @Published var compactMode: Bool
+
+    enum PasteDestination: String, CaseIterable {
+        case activeApp = "active-app"
+        case clipboard
+
+        var sendsCommandV: Bool { self == .activeApp }
+    }
+
+    private enum Keys {
+        static let pasteDestination = "pasteDestination"
+        static let alwaysPlainText = "alwaysPlainText"
+        static let soundEffects = "soundEffects"
+        static let showMenuBar = "showMenuBarIcon"
+        static let runInBackground = "runInBackground"
+        static let historyForever = "historyForever"
+        static let historyRetentionDays = "historyRetentionDays"
+        static let launchAtLogin = "launchAtLogin"
+        static let compactMode = "compactMode"
+    }
+
+    private var observers: [NSObjectProtocol] = []
+    private var bag = Set<AnyCancellable>()
+
+    private init() {
+        let d = UserDefaults.standard
+        d.register(defaults: [
+            Keys.pasteDestination: "active-app",
+            Keys.alwaysPlainText: false,
+            Keys.soundEffects: false,
+            Keys.showMenuBar: true,
+            Keys.runInBackground: true,
+            Keys.historyForever: false,
+            Keys.historyRetentionDays: 30,
+            Keys.launchAtLogin: false,
+            Keys.compactMode: false
+        ])
+
+        self.pasteDestination = PasteDestination(rawValue: d.string(forKey: Keys.pasteDestination) ?? "active-app") ?? .activeApp
+        self.alwaysPlainText = d.bool(forKey: Keys.alwaysPlainText)
+        self.soundEffects = d.bool(forKey: Keys.soundEffects)
+        self.showMenuBar = d.bool(forKey: Keys.showMenuBar)
+        self.runInBackground = d.bool(forKey: Keys.runInBackground)
+        self.historyForever = d.bool(forKey: Keys.historyForever)
+        self.historyRetentionDays = d.integer(forKey: Keys.historyRetentionDays)
+        self.compactMode = d.bool(forKey: Keys.compactMode)
+
+        // Mirror writes from SwiftUI AppStorage back into @Published streams.
+        observe(Keys.pasteDestination) { [weak self] in
+            guard let self else { return }
+            let raw = UserDefaults.standard.string(forKey: Keys.pasteDestination) ?? "active-app"
+            self.pasteDestination = PasteDestination(rawValue: raw) ?? .activeApp
+        }
+        observe(Keys.alwaysPlainText) { [weak self] in self?.alwaysPlainText = UserDefaults.standard.bool(forKey: Keys.alwaysPlainText) }
+        observe(Keys.soundEffects) { [weak self] in self?.soundEffects = UserDefaults.standard.bool(forKey: Keys.soundEffects) }
+        observe(Keys.showMenuBar) { [weak self] in self?.showMenuBar = UserDefaults.standard.bool(forKey: Keys.showMenuBar) }
+        observe(Keys.runInBackground) { [weak self] in self?.runInBackground = UserDefaults.standard.bool(forKey: Keys.runInBackground) }
+        observe(Keys.historyForever) { [weak self] in self?.historyForever = UserDefaults.standard.bool(forKey: Keys.historyForever) }
+        observe(Keys.historyRetentionDays) { [weak self] in
+            self?.historyRetentionDays = UserDefaults.standard.integer(forKey: Keys.historyRetentionDays)
+        }
+        observe(Keys.compactMode) { [weak self] in self?.compactMode = UserDefaults.standard.bool(forKey: Keys.compactMode) }
+        observe(Keys.launchAtLogin) {
+            let on = UserDefaults.standard.bool(forKey: Keys.launchAtLogin)
+            try? LoginItem.setEnabled(on)
+        }
+    }
+
+    private func observe(_ key: String, action: @escaping @MainActor () -> Void) {
+        let token = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { _ in Task { @MainActor in action() } }
+        observers.append(token)
+    }
+
+    /// Play the paste/copy sound when `soundEffects` is on.
+    func playPasteSound() {
+        guard soundEffects else { return }
+        NSSound(named: "Pop")?.play()
+    }
+}
