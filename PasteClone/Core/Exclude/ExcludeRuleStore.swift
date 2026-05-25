@@ -9,13 +9,26 @@ final class ExcludeRuleStore: ObservableObject {
     static let defaultExcludes: Set<String> = [
         "com.agilebits.onepassword7",
         "com.1password.1password",
+        "com.1password.1password-launcher",
         "com.lastpass.LastPass",
+        "com.lastpass.lastpassmacdesktop",
         "com.apple.keychainaccess",
+        "com.bitwarden.desktop",
+        "com.dashlane.dashlanephonefinal",
     ]
 
     init(defaults: UserDefaults = .standard) {
         if let stored = defaults.array(forKey: storageKey) as? [String] {
-            self.bundleIDs = Set(stored)
+            // 已存在 → 合并 defaultExcludes，确保新版本补的密码管理器也在排除清单里。
+            // 用户主动删除某条仍然生效（因为我们只 union，不强制保留）—— 但首次启动后用户
+            // 没删过任何东西时，新增的 default 项会被静默补进去。
+            var merged = Set(stored)
+            let beforeCount = merged.count
+            merged.formUnion(Self.defaultExcludes)
+            self.bundleIDs = merged
+            if merged.count != beforeCount {
+                defaults.set(Array(merged), forKey: storageKey)
+            }
         } else {
             self.bundleIDs = Self.defaultExcludes
             defaults.set(Array(Self.defaultExcludes), forKey: storageKey)

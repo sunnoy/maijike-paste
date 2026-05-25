@@ -34,6 +34,13 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         guard let window else { NSLog("[PasteClone] show: window nil"); return }
+        // 屏幕正在被录制/共享 + 用户没勾 "Show during screen sharing" → 拒绝显示
+        // PrivacySettings 启动时会调用 register(defaults:)，默认 false（隐私优先）
+        let showDuringSharing = UserDefaults.standard.bool(forKey: "privacy.showDuringScreenSharing")
+        if Self.isScreenBeingCaptured() && !showDuringSharing {
+            NSLog("[PasteClone] show: screen sharing active, HUD suppressed")
+            return
+        }
         viewModel.reloadPinboards()
         viewModel.reload()
         viewModel.clearMultiSelection()
@@ -149,6 +156,24 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     /// SwiftUI @FocusState 焦点。这两个方法保留只是为了清晰地标记搜索边界。
     private func enterTextInputMode() {}
     private func leaveTextInputMode() {}
+
+    /// macOS 没有一个干净的 API 检测"屏幕正在被共享/录制"。
+    /// 退而求次：只检测**毫无疑问就是当前在录屏/共享桌面**的进程在运行：
+    ///   - macOS 内置 ScreenSharing / 远程桌面
+    ///   - QuickTime 录屏面板 / ⌘⇧5 截图录屏 UI
+    ///   - OBS
+    ///   - Zoom 内置 screen share helper (不是主进程)
+    /// 一般会议软件（Zoom/Teams/微信）光在运行不代表正在共享，**不**列入。
+    static func isScreenBeingCaptured() -> Bool {
+        let suspects: Set<String> = [
+            "com.apple.ScreenSharing",
+            "com.apple.RemoteDesktop",
+            "com.apple.screencaptureui",   // ⌘⇧5 面板（处于活跃录屏状态时常驻）
+            "com.obsproject.obs-studio",
+        ]
+        let running = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
+        return running.contains(where: suspects.contains)
+    }
 
     private static func currentScreen() -> NSScreen {
         // 优先用鼠标所在屏幕；否则带 menu bar 的主屏；否则第一个
@@ -346,9 +371,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
             togglePauseFromHUD()
             return nil
         case 48:
-            // Tab — toggle search focus / between search and results
-            viewModel.isSearching.toggle()
-            if viewModel.isSearching { enterTextInputMode() }
+            // Tab / ⇧Tab — 切下一个 / 上一个 Pinboard（原版默认）
+            viewModel.cyclePinboard(forward: !modifiers.contains(.shift))
             return nil
         default: break
         }

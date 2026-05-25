@@ -100,4 +100,22 @@ final class AppSettings: ObservableObject {
         guard soundEffects else { return }
         NSSound(named: "Pop")?.play()
     }
+
+    /// Copy 时的提示音 —— 原版会有，但比 paste 更轻
+    func playCopySound() {
+        guard soundEffects else { return }
+        NSSound(named: "Tink")?.play()
+    }
+
+    /// Stack pop 时的提示音
+    func playStackPopSound() {
+        guard soundEffects else { return }
+        NSSound(named: "Bottle")?.play()
+    }
+
+    /// 错误提示
+    func playErrorSound() {
+        guard soundEffects else { return }
+        NSSound(named: "Funk")?.play()
+    }
 }

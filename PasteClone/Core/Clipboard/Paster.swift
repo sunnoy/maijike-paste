@@ -32,6 +32,7 @@ final class Paster {
         watcher?.suspend()
         writeToPasteboard(item: item, asPlainText: asPlainText)
         watcher?.resume()
+        AppSettings.shared.playCopySound()
     }
 
     func copySequence(_ items: [ClipboardItem], asPlainText: Bool = false) {

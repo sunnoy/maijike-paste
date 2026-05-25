@@ -357,6 +357,46 @@ enum OnboardingState {
     }
 }
 
+/// 启动时跟 lastLaunchedVersion 的 major/minor/patch 对比，决定是否弹 What's New
+enum WhatsNewState {
+    private static let majorKey = "lastLaunchedVersion.major"
+    private static let minorKey = "lastLaunchedVersion.minor"
+    private static let patchKey = "lastLaunchedVersion.patch"
+
+    /// 返回 true 仅当当前版本的 minor 或 major 比上次启动的更高。
+    /// patch 升级（bug fix）默认不弹，避免每次小修都打扰。
+    static func shouldShow() -> Bool {
+        let current = parse(currentVersion)
+        let last = (
+            UserDefaults.standard.object(forKey: majorKey) as? Int ?? 0,
+            UserDefaults.standard.object(forKey: minorKey) as? Int ?? 0,
+            UserDefaults.standard.object(forKey: patchKey) as? Int ?? 0
+        )
+        // 第一次启动（last 全 0 且 onboarding 未完成）不弹 —— 让 onboarding 处理
+        if last == (0, 0, 0) && OnboardingState.shouldRun() { return false }
+        return current.major > last.0 || (current.major == last.0 && current.minor > last.1)
+    }
+
+    static func markShown() {
+        let v = parse(currentVersion)
+        let d = UserDefaults.standard
+        d.set(v.major, forKey: majorKey)
+        d.set(v.minor, forKey: minorKey)
+        d.set(v.patch, forKey: patchKey)
+    }
+
+    static var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+    }
+
+    private static func parse(_ v: String) -> (major: Int, minor: Int, patch: Int) {
+        let parts = v.split(separator: ".").compactMap { Int($0) }
+        return (parts.count > 0 ? parts[0] : 0,
+                parts.count > 1 ? parts[1] : 0,
+                parts.count > 2 ? parts[2] : 0)
+    }
+}
+
 /// Shown when `lastLaunchedVersion` differs from the current bundle version.
 struct WhatsNewScene: View {
     @Environment(\.dismiss) private var dismiss

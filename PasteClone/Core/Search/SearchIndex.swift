@@ -16,7 +16,7 @@ final class SearchIndex {
 
     private var db: OpaquePointer?
     private let dbURL: URL
-    private let currentSchemaVersion: Int = 1
+    private let currentSchemaVersion: Int = 2
 
     init() {
         let support = (try? FileManager.default.url(
@@ -41,9 +41,27 @@ final class SearchIndex {
 
     private func createSchema() {
         guard let db else { return }
+        // 读旧版本，决定是否需要 DROP TABLE 重建 fts
+        var oldVersion: Int = 0
+        var checkStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT version FROM schema_version LIMIT 1;", -1, &checkStmt, nil) == SQLITE_OK {
+            if sqlite3_step(checkStmt) == SQLITE_ROW {
+                oldVersion = Int(sqlite3_column_int(checkStmt, 0))
+            }
+        }
+        sqlite3_finalize(checkStmt)
+        if oldVersion < currentSchemaVersion {
+            // tokenchars 改了 → 重建 fts 索引（旧 schema 不会被新查询命中代码 token）
+            sqlite3_exec(db, "DROP TABLE IF EXISTS items_fts;", nil, nil, nil)
+        }
+
+        // fts5 tokenize: unicode61 + tokenchars 保留 # $ % { } [ ] _ . - 这样可以搜
+        // hex 颜色 (#FF0000)、JSON ({key}, [1])、变量名 (snake_case)、URL path (foo/bar)、
+        // 文件后缀 (.swift)、命名空间 (a.b.c)
+        let fts5Tokenize = "tokenize='unicode61 tokenchars ''#$%{}[]_.-'''"
         let statements = [
             "CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, app TEXT, timestamp REAL, type INTEGER, title TEXT, content TEXT, device TEXT);",
-            "CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(app, type, title, content, device, content='items', content_rowid='rowid', tokenize='unicode61');",
+            "CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(app, type, title, content, device, content='items', content_rowid='rowid', \(fts5Tokenize));",
             "CREATE TABLE IF NOT EXISTS items_ocr(item_id TEXT PRIMARY KEY, metadata TEXT);",
             "CREATE TABLE IF NOT EXISTS ocr_queue(id TEXT PRIMARY KEY, added_at REAL);",
             "CREATE TABLE IF NOT EXISTS fts_queue(id TEXT PRIMARY KEY, added_at REAL);",
@@ -53,7 +71,15 @@ final class SearchIndex {
         for sql in statements {
             sqlite3_exec(db, sql, nil, nil, nil)
         }
-        sqlite3_exec(db, "INSERT OR IGNORE INTO schema_version(version) VALUES(\(currentSchemaVersion));", nil, nil, nil)
+        // 写入新版本号（先清掉旧的，确保唯一）
+        sqlite3_exec(db, "DELETE FROM schema_version;", nil, nil, nil)
+        sqlite3_exec(db, "INSERT INTO schema_version(version) VALUES(\(currentSchemaVersion));", nil, nil, nil)
+
+        if oldVersion < currentSchemaVersion && oldVersion > 0 {
+            // 重建后需要把 items 里的内容重新插入 fts。INSERT INTO ... fts5 special rebuild 命令：
+            sqlite3_exec(db, "INSERT INTO items_fts(items_fts) VALUES('rebuild');", nil, nil, nil)
+            NSLog("[SearchIndex] migrated tokenize: v\(oldVersion) → v\(currentSchemaVersion), rebuilt fts")
+        }
     }
 
     /// Insert or refresh an item in the index.

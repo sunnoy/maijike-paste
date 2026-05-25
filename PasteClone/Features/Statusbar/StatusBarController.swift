@@ -174,7 +174,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // 4. Settings… (⌘,)
+        // 4. Recent Items 子菜单
+        let recentMenu = NSMenuItem(title: "Recent Items", action: nil, keyEquivalent: "")
+        recentMenu.submenu = recentItemsSubmenu()
+        menu.addItem(recentMenu)
+
+        menu.addItem(.separator())
+
+        // 5. Settings… (⌘,)
         let prefsItem = NSMenuItem(title: "Settings…", action: #selector(openPreferences), keyEquivalent: ",")
         prefsItem.target = self
         menu.addItem(prefsItem)
@@ -203,6 +210,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(quit)
 
         refreshButton()
+    }
+
+    private func recentItemsSubmenu() -> NSMenu {
+        let menu = NSMenu()
+        environment.hudViewModel.reload()
+        let recent = Array(environment.hudViewModel.items.prefix(10))
+        if recent.isEmpty {
+            let empty = NSMenuItem(title: "No clips yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return menu
+        }
+        for (idx, item) in recent.enumerated() {
+            let title = item.preview
+                .replacingOccurrences(of: "\n", with: " ")
+                .prefix(60)
+            let mi = NSMenuItem(
+                title: "\(idx + 1). \(title)",
+                action: #selector(pasteRecent(_:)),
+                keyEquivalent: idx < 9 ? "\(idx + 1)" : ""
+            )
+            mi.keyEquivalentModifierMask = [.command]
+            mi.target = self
+            mi.representedObject = item.id
+            menu.addItem(mi)
+        }
+        return menu
     }
 
     private func pauseSubmenu() -> NSMenu {

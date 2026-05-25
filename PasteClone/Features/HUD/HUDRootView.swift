@@ -85,11 +85,32 @@ struct HUDRootView: View {
             Image(systemName: "doc.on.clipboard")
                 .font(.system(size: 26))
                 .foregroundStyle(.secondary)
-            Text("No clips yet — copy something to start.")
+            Text(viewModel.isSearching && !viewModel.query.text.isEmpty
+                 ? "No results for \"\(viewModel.query.text)\""
+                 : "No clips yet — copy something to start.")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
+            // 搜索无结果时显示拼写建议
+            if viewModel.isSearching && !viewModel.query.text.isEmpty {
+                let suggestions = VocabularySuggester.shared.suggestions(for: viewModel.query.text, limit: 4)
+                if !suggestions.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("Did you mean:")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        ForEach(suggestions, id: \.self) { word in
+                            Button(word) {
+                                viewModel.setSearchText(word)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+            }
         }
-        .frame(width: 280, height: 250)
+        .frame(width: 320, height: 260)
     }
 
     private func handleItemAction(_ action: ItemAction, on item: ClipboardItem) {
@@ -122,9 +143,31 @@ struct HUDRootView: View {
             NotificationCenter.default.post(name: Notification.Name("PasteClone.shareItem"), object: item.id)
         case .preview:
             viewModel.isPreviewing = true
-        case .open, .openIn, .openWith:
+        case .open, .openIn:
             if let urlString = item.webURLString, let url = URL(string: urlString) {
                 NSWorkspace.shared.open(url)
+            } else if let fileURL = firstResolvedFileURL(for: item) {
+                NSWorkspace.shared.open(fileURL)
+            }
+        case .openWith:
+            // 弹 NSOpenPanel 让用户选 .app
+            let urlsToOpen: [URL]
+            if let urlString = item.webURLString, let url = URL(string: urlString) {
+                urlsToOpen = [url]
+            } else if let fileURL = firstResolvedFileURL(for: item) {
+                urlsToOpen = [fileURL]
+            } else {
+                urlsToOpen = []
+            }
+            guard !urlsToOpen.isEmpty else { break }
+            let panel = NSOpenPanel()
+            panel.title = "Open with..."
+            panel.directoryURL = URL(fileURLWithPath: "/Applications")
+            panel.allowedContentTypes = [.application]
+            panel.allowsMultipleSelection = false
+            if panel.runModal() == .OK, let appURL = panel.url {
+                let cfg = NSWorkspace.OpenConfiguration()
+                NSWorkspace.shared.open(urlsToOpen, withApplicationAt: appURL, configuration: cfg)
             }
         case .revealInFinder:
             let urls = item.fileBookmarks.compactMap { data -> URL? in
@@ -137,13 +180,23 @@ struct HUDRootView: View {
         }
     }
 
-    /// 把 ClipboardItem 投影成可拖拽的 Transferable，根据 kind 选最合适的负载。
+    /// 拖拽 ClipboardItem 时的负载：内部用 `pasteclone-id:<UUID>` 编码 item.id，
+    /// 落点（Pinboard chip）通过 id 反查 → 100% 准确。
+    /// 拖到外部 App 时这串也会出现，但通常用户不会把 chip 当外部目标拖。
+    /// 如果以后要拖到外部 App，可以改用 NSItemProvider 注册多 representation。
     private func itemProvider(for item: ClipboardItem) -> String {
-        // SwiftUI .draggable 接受任意 Transferable。我们用最常见的 plainText 作为拖拽载体；
-        // 拖到富文本 App 也能正确粘进去。
-        if let text = item.plainText, !text.isEmpty { return text }
-        if let url = item.webURLString { return url }
-        return item.preview
+        return "pasteclone-id:\(item.id.uuidString)"
+    }
+
+    /// 解析 item.fileBookmarks 拿到第一个可用的 URL
+    private func firstResolvedFileURL(for item: ClipboardItem) -> URL? {
+        for data in item.fileBookmarks {
+            var stale = false
+            if let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                return url
+            }
+        }
+        return nil
     }
 }
 
@@ -308,16 +361,19 @@ private struct HUDTopBar: View {
         }
         .buttonStyle(.plain)
         .dropDestination(for: String.self) { droppedTexts, _ in
-            // 把拖入的条目找到再 pin 到这个 pinboard。
-            // droppedTexts 是 plainText/url 列表，需要反查 ClipboardItem。
+            // 解析 pasteclone-id:<UUID> → 通过 id 精确反查 item
             guard let id else { return false }
             let target = viewModel.pinboards.first(where: { $0.id == id })
-            for text in droppedTexts {
-                if let item = viewModel.items.first(where: { ($0.plainText ?? $0.preview) == text }) {
-                    viewModel.pin(item, to: target)
-                }
+            let prefix = "pasteclone-id:"
+            var changed = false
+            for raw in droppedTexts where raw.hasPrefix(prefix) {
+                let uuidStr = String(raw.dropFirst(prefix.count))
+                guard let uuid = UUID(uuidString: uuidStr),
+                      let item = viewModel.items.first(where: { $0.id == uuid }) else { continue }
+                viewModel.pin(item, to: target)
+                changed = true
             }
-            return true
+            return changed
         }
     }
 

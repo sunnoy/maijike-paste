@@ -1,6 +1,7 @@
 import AppKit
 import KeyboardShortcuts
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Mirrors Paste 6.5.2 Settings tree (see spec A.13).
 struct PreferencesScene: View {
@@ -20,12 +21,14 @@ struct PreferencesScene: View {
                 .tabItem { Label("Keyboard", systemImage: "command") }
             SyncPane(sync: sync)
                 .tabItem { Label("iCloud Sync", systemImage: "icloud") }
-            HistoryPane()
+            HistoryPane(environment: environment)
                 .tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
             PrivacyPane(excludes: excludes, privacy: privacy)
                 .tabItem { Label("Privacy", systemImage: "lock") }
             PinboardsPane(environment: environment)
                 .tabItem { Label("Pinboards", systemImage: "pin") }
+            SiriShortcutsPane()
+                .tabItem { Label("Siri & Shortcuts", systemImage: "mic") }
             AboutPane()
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
@@ -182,8 +185,10 @@ private struct SyncPane: View {
 // MARK: - History
 
 private struct HistoryPane: View {
+    var environment: AppEnvironment
     @AppStorage("historyRetentionDays") private var retentionDays: Int = 30
     @AppStorage("historyForever") private var forever: Bool = false
+    @State private var ioMessage: String?
 
     var body: some View {
         Form {
@@ -200,9 +205,49 @@ private struct HistoryPane: View {
                     .pickerStyle(.menu)
                 }
             }
+
+            Section("Backup") {
+                HStack {
+                    Button("Export Backup…") { exportBackup() }
+                    Button("Import Backup…") { importBackup() }
+                    Spacer()
+                }
+                if let ioMessage {
+                    Text(ioMessage).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .padding()
+    }
+
+    private func exportBackup() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "PasteClone-Backup-\(Date().formatted(.iso8601.year().month().day())).json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try ImportExport.export(from: environment.context)
+            try data.write(to: url)
+            ioMessage = "Exported \(data.count) bytes"
+        } catch {
+            ioMessage = "Export failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func importBackup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            try ImportExport.import(data, into: environment.context)
+            environment.hudViewModel.reload()
+            ioMessage = "Imported successfully"
+        } catch {
+            ioMessage = "Import failed: \(error.localizedDescription)"
+        }
     }
 }
 
@@ -305,6 +350,34 @@ private struct PinboardsPane: View {
                         .buttonStyle(.plain)
                     }
                 }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+}
+
+// MARK: - Siri & Shortcuts
+
+private struct SiriShortcutsPane: View {
+    var body: some View {
+        Form {
+            Section("App Intents") {
+                Text("PasteClone exposes the following actions to Siri, the Shortcuts app, and Spotlight:")
+                    .font(.caption).foregroundStyle(.secondary)
+                LabeledContent("Create Clipboard Item", value: "Save text to history")
+                LabeledContent("Create Pinboard", value: "Create a new pinboard")
+                LabeledContent("Get Item at Index", value: "Read a clipboard entry by position")
+                LabeledContent("Get Latest Item", value: "Read the most recent clipboard entry")
+            }
+            Section {
+                Button("Open Shortcuts app") {
+                    if let url = URL(string: "shortcuts://") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Text("In Shortcuts, search for 'PasteClone' to add these actions to your workflows.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

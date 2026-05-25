@@ -7,6 +7,27 @@ final class AppColorExtractor {
 
     private var cache: [String: NSColor] = [:]
     private let fallback = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.18, alpha: 1)
+    private let persistenceKey = "appColorCache.v1"
+
+    /// 启动时加载持久化的 bundleID → hex 映射，避免首次访问时算 dominantColor 卡顿
+    private init() {
+        if let stored = UserDefaults.standard.dictionary(forKey: persistenceKey) as? [String: UInt] {
+            for (bundleID, hex) in stored {
+                cache[bundleID] = NSColor(srgbHex: UInt32(hex))
+            }
+        }
+    }
+
+    private func persist(_ bundleID: String, color: NSColor) {
+        guard let s = color.usingColorSpace(.sRGB) else { return }
+        let r = UInt32(s.redComponent * 255) & 0xFF
+        let g = UInt32(s.greenComponent * 255) & 0xFF
+        let b = UInt32(s.blueComponent * 255) & 0xFF
+        let hex = (r << 16) | (g << 8) | b
+        var stored = (UserDefaults.standard.dictionary(forKey: persistenceKey) as? [String: UInt]) ?? [:]
+        stored[bundleID] = UInt(hex)
+        UserDefaults.standard.set(stored, forKey: persistenceKey)
+    }
 
     // 已知 App 主色：从 Paste 6.5.2 实际数据库 ZAPPLICATIONENTITY.ZRAWCOLOR 解码出来的真实值。
     // 这些值是 Paste 自己算出来的，保留作为"事实校准"——这样我们的算法选错时也能给出和原版一致的色。
@@ -36,6 +57,7 @@ final class AppColorExtractor {
         if let cached = cache[bundleID] { return cached }
         if let verified = verifiedPalette[bundleID] {
             cache[bundleID] = verified
+            persist(bundleID, color: verified)
             return verified
         }
 
@@ -49,6 +71,7 @@ final class AppColorExtractor {
         }
         let color = icon.flatMap(Self.dominantColor(of:)) ?? fallback
         cache[bundleID] = color
+        persist(bundleID, color: color)
         return color
     }
 

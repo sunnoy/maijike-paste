@@ -8,6 +8,8 @@ struct HUDCardView: View {
     let isMultiSelected: Bool
     /// HUD ScrollView 可用高度。卡片高度=该值减去 padding；宽度按宽高比缩放。
     var availableHeight: CGFloat = 0
+    /// Color 卡片显示格式：0=HEX, 1=RGB, 2=HSB
+    @State private var colorFormatIndex: Int = 0
 
     /// 卡片基准比例 (w/h) —— compact 比例略矮，正常比例瘦高
     private var aspectRatio: CGFloat {
@@ -129,6 +131,26 @@ struct HUDCardView: View {
         }
     }
 
+    /// Color 卡的当前格式文本。点击 colorBody 后 cycle HEX → RGB → HSB
+    private var colorMetaText: String {
+        guard let hex = item.colorHex, let c = NSColor(hex: hex)?.usingColorSpace(.sRGB) else {
+            return item.colorHex ?? "Color"
+        }
+        switch colorFormatIndex {
+        case 1:
+            let r = Int(c.redComponent * 255)
+            let g = Int(c.greenComponent * 255)
+            let b = Int(c.blueComponent * 255)
+            return "rgb(\(r),\(g),\(b))"
+        case 2:
+            var h: CGFloat = 0, s: CGFloat = 0, br: CGFloat = 0, _a: CGFloat = 0
+            c.getHue(&h, saturation: &s, brightness: &br, alpha: &_a)
+            return String(format: "hsb(%d°,%d%%,%d%%)", Int(h * 360), Int(s * 100), Int(br * 100))
+        default:
+            return hex
+        }
+    }
+
     private var kindTitle: String {
         switch item.primaryKind {
         case .image: return "Image"
@@ -161,7 +183,7 @@ struct HUDCardView: View {
             if let host = item.webURLString.flatMap(URL.init(string:))?.host { return host }
             return "Link"
         case .color:
-            return item.colorHex ?? "Color"
+            return colorMetaText
         default:
             let chars = item.plainText?.count ?? item.preview.count
             return "\(chars) characters"
@@ -218,6 +240,10 @@ struct HUDCardView: View {
                 } else {
                     Color.gray
                 }
+            }
+            // 点击切换 HEX → RGB → HSB
+            .onTapGesture {
+                colorFormatIndex = (colorFormatIndex + 1) % 3
             }
         default:
             Text(item.plainText ?? item.preview)

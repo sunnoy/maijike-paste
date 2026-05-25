@@ -35,6 +35,7 @@ final class PasteStack {
         guard !items.isEmpty else { return nil }
         let head = isReversed ? items.removeLast() : items.removeFirst()
         if items.isEmpty { isActive = false }
+        AppSettings.shared.playStackPopSound()
         return head
     }
 
