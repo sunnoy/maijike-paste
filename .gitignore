@@ -34,6 +34,19 @@ xcuserdata/
 *.dSYM.zip
 *.dSYM
 
+# Distribution artifacts (打包脚本输出，不上仓库)
+*.zip
+PasteClone-distribution.zip
+
+# Code signing materials (私钥永远不进 git)
+*.p12
+*.key
+*.pem
+.pasteclone-signing/
+
+# Build logs
+/tmp/pasteclone-build.log
+
 # XcodeGen generated project (不要提交自动生成的 .xcodeproj)
 PasteClone.xcodeproj/
 !project.yml
