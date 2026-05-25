@@ -16,8 +16,29 @@ set -euo pipefail
 
 REPO=/Users/lirui/Documents/repo/past-mac
 CERT_NAME="PasteClone Self Signed"
+CERT_DIR=/tmp/pcsign
+CERT_CRT="$CERT_DIR/pc.crt"
+CERT_KEY="$CERT_DIR/pc.key"
 ENT="$REPO/PasteClone/Resources/PasteClone.local.entitlements"
 DEST=~/Applications/PasteClone.app
+
+# ---- ensure self-signed cert exists in keychain ----
+if ! security find-identity -v -p codesigning login.keychain-db 2>/dev/null | grep -qF "$CERT_NAME"; then
+    echo "==> generating self-signed cert"
+    mkdir -p "$CERT_DIR"
+    if [[ ! -f "$CERT_KEY" ]]; then
+        openssl genrsa -out "$CERT_KEY" 2048 2>/dev/null
+    fi
+    if [[ ! -f "$CERT_CRT" ]]; then
+        openssl req -new -x509 -days 3650 -key "$CERT_KEY" -out "$CERT_CRT" \
+            -subj "/CN=$CERT_NAME" 2>/dev/null
+    fi
+    echo "==> importing cert into login keychain"
+    security import "$CERT_CRT" -k login.keychain-db -A 2>/dev/null
+    echo "==> setting codeSign trust"
+    security add-trusted-cert -d -r trustRoot -p codeSign -k login.keychain-db "$CERT_CRT" 2>/dev/null
+    echo "==> cert imported — you may need to re-enter keychain password once"
+fi
 
 cd "$REPO"
 
