@@ -16,6 +16,12 @@ final class HUDViewModel {
     var isPreviewing: Bool = false
     var isFilterPanelPresented: Bool = false
 
+    /// items 的 id → index 查表,O(1) 替换 firstIndex(where:) 线性扫。
+    /// 每次 items 重新赋值后同步重建。
+    private var itemIndex: [UUID: Int] = [:]
+
+    func indexOfItem(id: UUID) -> Int? { itemIndex[id] }
+
     let search: SearchService
     private let context: ModelContext
 
@@ -27,8 +33,11 @@ final class HUDViewModel {
     }
 
     func reload() {
+        let signpost = HUDSignpost.begin(.hudReload)
+        defer { HUDSignpost.end(.hudReload, signpost) }
         sourceApps = search.sourceApps()
         items = search.search(query)
+        rebuildIndex()
         if items.isEmpty {
             selectedIndex = 0
             selectionAnchorIndex = 0
@@ -36,6 +45,13 @@ final class HUDViewModel {
             selectedIndex = min(selectedIndex, items.count - 1)
             selectionAnchorIndex = min(selectionAnchorIndex, items.count - 1)
         }
+    }
+
+    private func rebuildIndex() {
+        var idx: [UUID: Int] = [:]
+        idx.reserveCapacity(items.count)
+        for (i, item) in items.enumerated() { idx[item.id] = i }
+        itemIndex = idx
     }
 
     func reloadPinboards() {
@@ -59,7 +75,19 @@ final class HUDViewModel {
 
     func setSearchText(_ text: String) {
         query.text = text
-        reload()
+        scheduleDebouncedReload()
+    }
+
+    /// 搜索框输入的高频路径走 debounce —— 用户连打 5 个字符不应该触发 5 次全表 reload,
+    /// 等 80ms 没新输入再统一 reload 一次。
+    private var debounceTask: Task<Void, Never>?
+    private func scheduleDebouncedReload() {
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self else { return }
+            self.reload()
+        }
     }
 
     func beginSearch(with text: String = "") {

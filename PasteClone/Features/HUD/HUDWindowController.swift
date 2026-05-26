@@ -11,6 +11,13 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     private var previousFrontmostApp: NSRunningApplication?
     private var keyMonitor: Any?
     private var globalClickMonitor: Any?
+    /// 标记一次 dismiss 正在进行 —— show() 时如果置位,要主动 cancel 掉旧动画 + 阻止
+    /// 旧 dismiss 的 completion 把新 show 的窗口 orderOut 掉。
+    /// nonce 每次 dismiss 自增,completion 里检查 nonce 一致才执行真正的 orderOut。
+    private var dismissNonce: Int = 0
+    /// reentry 守卫:dismiss() 内部会主动 resignKey,resignKey 触发 windowDidResignKey 又会调 dismiss()
+    /// → 无穷递归 → 栈爆。这个 flag 让 windowDidResignKey 在我们主动 resignKey 期间不再二次进入 dismiss。
+    private var isDismissing: Bool = false
 
     init(viewModel: HUDViewModel, paster: Paster) {
         self.viewModel = viewModel
@@ -24,7 +31,17 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// toggle 的"过冷"时间戳。连按 ⇧⌘V 时,小于这个间隔的二次按键会被忽略 ——
+    /// 避免出现"连按导致 HUD 在弹出/收起间来回跳"的反人类体验。
+    /// CASpringAnimation 在中途被打断接续时观感上可以接受,但 model 状态(visible/不可见)
+    /// 反复切换会让用户分不清到底想要什么状态。
+    private var lastToggleAt: CFAbsoluteTime = 0
+    private static let toggleDebounceInterval: CFAbsoluteTime = 0.35
+
     func toggle() {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastToggleAt >= Self.toggleDebounceInterval else { return }
+        lastToggleAt = now
         if window?.isVisible == true {
             dismiss()
         } else {
@@ -34,6 +51,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         guard let window else { NSLog("[PasteClone] show: window nil"); return }
+        let signpost = HUDSignpost.begin(.hudShow)
+        defer { HUDSignpost.end(.hudShow, signpost) }
         // 屏幕正在被录制/共享 + 用户没勾 "Show during screen sharing" → 拒绝显示
         // PrivacySettings 启动时会调用 register(defaults:)，默认 false（隐私优先）
         let showDuringSharing = UserDefaults.standard.bool(forKey: "privacy.showDuringScreenSharing")
@@ -41,6 +60,10 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
             NSLog("[PasteClone] show: screen sharing active, HUD suppressed")
             return
         }
+        // 让任何在跑的 dismiss completion 不要把这次 show 的窗口 orderOut 掉。
+        // dismissNonce 自增后,上一轮 dismiss 的 completion 拿到的是旧值 → 自动跳过。
+        dismissNonce += 1
+        isDismissing = false  // show 重置守卫,不论上一轮 completion 是否跑过
         viewModel.reloadPinboards()
         viewModel.reload()
         viewModel.clearMultiSelection()
@@ -49,52 +72,179 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         viewModel.isPreviewing = false
         viewModel.selectedIndex = 0
         viewModel.selectionAnchorIndex = 0
+
+        // ⚠️ 重点改动:
+        // 之前是用 NSAnimationContext 同时 animate window.frame + alphaValue —— frame 变化会让
+        // NSHostingView/SwiftUI 在 0.32s 内每一帧重 layout(GeometryReader.size 也跟着变),整棵 HUD
+        // 在弹起期间反复 layout 是肉眼可感的卡顿源。
+        //
+        // 改成:window.frame 一次到位,然后只动 contentView.layer 的 transform(translation.y)
+        // + opacity。Core Animation 把这两条单独走合成器,主线程 0 参与,SwiftUI 不会被打扰。
+        // spring 用 CASpringAnimation —— 物理 spring 在快速连按时能正确接续速度,不会硬切。
         let finalFrame = Self.defaultFrame()
-        // 起始位置：把 HUD 推到屏幕下方外面（offsetY = 全屏高度的 12% 或 60pt 取大），保持 alpha=0
-        let offset: CGFloat = max(60, finalFrame.height * 0.45)
-        var startFrame = finalFrame
-        startFrame.origin.y = finalFrame.origin.y - offset
-        NSLog("[PasteClone] show: from=\(startFrame) to=\(finalFrame)")
-        window.alphaValue = 0
-        window.setFrame(startFrame, display: false, animate: false)
+        window.setFrame(finalFrame, display: false, animate: false)
         // 记录唤起前的前台 app，dismiss 时还原焦点（实现"粘贴回原 app"）
         previousFrontmostApp = NSWorkspace.shared.frontmostApplication
+        // window.alphaValue 保持 1。所有视觉淡入/淡出都走 contentView.layer.opacity,
+        // 跟 layer.transform 同一根管子,不会出现"layer 跑完 alpha 还在飞"的撕裂。
+        window.alphaValue = 1
+        // 复位 dismiss 期间设的 ignoresMouseEvents,让 HUD 重新接收鼠标事件
+        window.ignoresMouseEvents = false
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
-        // spring 动画：从底部上滑 + 渐入
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.32
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)  // 类似 spring damping
-            ctx.allowsImplicitAnimation = true
-            window.animator().setFrame(finalFrame, display: true)
-            window.animator().alphaValue = 1
-        }
+
+        guard let contentView = window.contentView, let layer = contentView.layer else { return }
+        updateShadowPath()
+        // 起始位置:从底部向下推 60pt 或卡片高度 45%(取大)。
+        // 如果 dismiss 跑到一半被打断,presentation layer 的 transform 已经有 translation,
+        // CASpringAnimation 会从那里接续(initialVelocity 走默认 0,但起点是当前值)。
+        let offset: CGFloat = max(60, finalFrame.height * 0.45)
+        animateLayerIn(layer: layer, offset: offset)
+
         installKeyMonitor()
         installGlobalClickMonitor()
         NSLog("[PasteClone] show: visible=\(window.isVisible)")
     }
 
+    /// HUD 出现:layer translation.y 从 -offset → 0,opacity 0 → 1。
+    /// 阴影画在 contentView 的 layer 上,所以 layer.transform 平移时阴影一起平移,
+    /// layer.opacity 渐变时阴影一起淡出 —— 不会出现"内容沉下去阴影框还停在原地"。
+    ///
+    /// 选用 CASpringAnimation 而非固定时长贝塞尔曲线,目的是连按 ⇧⌘V 触发 toggle 时,
+    /// dismiss 还没跑完就 show 进来,spring 系统会用当前 presentation layer 的速度做接续,
+    /// 不会出现"硬切回去"的撕裂感。
+    private func animateLayerIn(layer: CALayer, offset: CGFloat) {
+        // 保险:清掉任何遗留的 dismiss 动画 + 重置 model 层。这样不论上一轮 dismiss
+        // 完成与否、是否被打断,这次 show 都从干净状态开始。
+        layer.removeAnimation(forKey: "hud.slide.out")
+        layer.removeAnimation(forKey: "hud.fade.out")
+        layer.removeAnimation(forKey: "hud.slide")
+        layer.removeAnimation(forKey: "hud.fade")
+        layer.opacity = 1
+        layer.transform = CATransform3DIdentity
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        // 物理参数:接近原版 SwiftUI .spring(response: 0.45, dampingFraction: 0.86)
+        // —— 快进慢停,几乎不过冲。
+        let slide = CASpringAnimation(keyPath: "transform.translation.y")
+        slide.fromValue = -offset
+        slide.toValue = 0
+        slide.mass = 1
+        slide.stiffness = 220
+        slide.damping = 28
+        slide.initialVelocity = 0
+        slide.duration = slide.settlingDuration
+        slide.fillMode = .both
+        slide.isRemovedOnCompletion = true
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 0.22
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        fade.fillMode = .both
+        fade.isRemovedOnCompletion = true
+
+        layer.add(slide, forKey: "hud.slide")
+        layer.add(fade, forKey: "hud.fade")
+
+        CATransaction.commit()
+    }
+
     func dismiss() {
         guard let window, window.isVisible else { return }
+        // reentry 守卫:resignKey 触发 windowDidResignKey 会重新调 dismiss(),这里直接 short-circuit。
+        if isDismissing { return }
+        isDismissing = true
         removeKeyMonitor()
         removeGlobalClickMonitor()
-        // 对称的退出动画：向下滑出 + 渐隐
-        let currentFrame = window.frame
-        let offset: CGFloat = max(60, currentFrame.height * 0.4)
-        var exitFrame = currentFrame
-        exitFrame.origin.y = currentFrame.origin.y - offset
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.6, 1.0)  // easeInOut
-            ctx.allowsImplicitAnimation = true
-            window.animator().setFrame(exitFrame, display: true)
-            window.animator().alphaValue = 0
-        }, completionHandler: {
+
+        guard let contentView = window.contentView, let layer = contentView.layer else {
             window.orderOut(nil)
-            // 复位 frame 以便下次 show 用 defaultFrame
-            window.setFrame(currentFrame, display: false, animate: false)
+            onDismiss?()
+            return
+        }
+
+        // 下降距离要足够远,让 HUD 真正沉出屏幕底部,而不是"飞一半就消失"。
+        // 用窗口自身高度作为下沉距离 → 一定能完全离开可视区。
+        let offset: CGFloat = window.frame.height
+
+        // ⚠️ 立刻让 panel 不再接收任何输入事件,即使 layer 还在飞:
+        //  - ignoresMouseEvents = true:鼠标穿过 HUD 落到下面的 app
+        //  - resignKey + 让目标 app 立刻接管 key window:键盘 ⌘V 事件路由到下面,不被 HUD local monitor 拦截
+        // 这是 paste 失败的根本原因 —— 没这两条的话,Paster 注入的 ⌘V 还会被 HUD 接住。
+        window.ignoresMouseEvents = true
+        window.resignKey()
+
+        // 标记这次 dismiss 的 nonce。如果在动画期间 show() 被调,
+        // 那边会把 dismissNonce 自增 → 本次 completion 里发现 nonce 已变就直接放弃 orderOut。
+        dismissNonce += 1
+        let myNonce = dismissNonce
+
+        // ⚠️ 关键:isRemovedOnCompletion = true,动画结束后自动从 layer 上摘除,
+        // model 层的 opacity/transform 才会重新生效(否则下次 show 时 layer 仍被锁在
+        // opacity=0、translation=-offset 状态,导致看到 HUD frame 但卡片不显示)。
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak window, weak layer] in
+            guard let self else { return }
+            // 期间被新 show() 打断 → 不要 orderOut,新 show 已经在用这个 window。
+            guard self.dismissNonce == myNonce else {
+                self.isDismissing = false
+                return
+            }
+            window?.orderOut(nil)
+            // 显式复位 model 值,以防 fillMode 的残留影响
+            layer?.opacity = 1
+            layer?.transform = CATransform3DIdentity
+            layer?.removeAnimation(forKey: "hud.slide.out")
+            layer?.removeAnimation(forKey: "hud.fade.out")
+            // 复位 window.alphaValue + ignoresMouseEvents,下次 show 才不会从异常状态开始
+            window?.alphaValue = 1
+            window?.ignoresMouseEvents = false
+            self.isDismissing = false
             self.onDismiss?()
-        })
+        }
+
+        let slide = CASpringAnimation(keyPath: "transform.translation.y")
+        slide.fromValue = 0
+        slide.toValue = -offset
+        // 下降参数:慢启动 + 持续匀加速 + 末段平稳,体感接近"沉下去"而不是"弹走"。
+        //   - stiffness 90:很软的弹簧,前段几乎线性加速,不会"嘣"一下
+        //   - damping 18:中等阻尼,配 stiffness 90 → 临界附近,不过冲
+        //   - mass 1.4:稍重 → 起步更柔
+        // 实测 settlingDuration ≈ 0.75-0.85s,视觉上是"缓缓沉下去"
+        slide.mass = 1.4
+        slide.stiffness = 90
+        slide.damping = 18
+        slide.initialVelocity = 0
+        slide.duration = slide.settlingDuration
+        slide.fillMode = .forwards
+        slide.isRemovedOnCompletion = true
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        // fade 与 slide 完全同步,且用 easeIn 让"消失"集中在后半段 ——
+        // 视觉上是"HUD 一直可见地在下沉,直到沉出屏幕的最后一刻才彻底淡掉"
+        fade.duration = slide.duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = true
+
+        // 在动画 commit 前就把 model 层 opacity 改为 0,这样动画移除后 layer 保持 0,
+        // 视觉上不会闪回到 1 —— show() 里再把它改回 1 + 加上 fadeIn 动画。
+        // (我们的 show() 已经会显式设 layer.opacity = 1,所以这里设 0 也安全)
+        layer.opacity = 0
+        layer.transform = CATransform3DMakeTranslation(0, -offset, 0)
+
+        layer.add(slide, forKey: "hud.slide.out")
+        layer.add(fade, forKey: "hud.fade.out")
+        // 阴影画在 contentView 自己的 layer 上(shadowContainer),layer.transform 平移时阴影一起走、
+        // layer.opacity 淡出时阴影一起淡 —— 不需要再去动 window.alphaValue,避免独立动画线程打架。
+
+        CATransaction.commit()
     }
 
     func pasteSelection(asPlainText: Bool = false) async {
@@ -108,7 +258,6 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         dismiss()
         // 3. 等焦点完全回到目标 app（activate 是异步的）
         try? await Task.sleep(for: .milliseconds(220))
-        NSLog("[HUD] pasteSelection target=\(target?.bundleIdentifier ?? "?") items=\(items.count)")
         if items.count == 1 {
             await paster.paste(items[0], asPlainText: asPlainText)
         } else {
@@ -187,13 +336,29 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func embedSwiftUI(into panel: NSPanel) {
+        // 外层 wrapper:专门画阴影。masksToBounds=false 才不会裁阴影,
+        // 不画底色,把视觉效果完全交给内层 visual。
+        // dismiss 时整层 layer.transform 平移,阴影会跟着走 —— 不会留在原地。
+        let shadowContainer = NSView()
+        shadowContainer.wantsLayer = true
+        shadowContainer.layer?.masksToBounds = false
+        shadowContainer.layer?.shadowColor = NSColor.black.cgColor
+        shadowContainer.layer?.shadowOpacity = 0.35
+        shadowContainer.layer?.shadowRadius = 28
+        shadowContainer.layer?.shadowOffset = CGSize(width: 0, height: -10)
+        // shadowPath 在 viewDidLayout 时再设(那时 bounds 才知道),没设之前 Core Animation 会按
+        // alpha 通道算 offscreen shadow —— 仍然能显示,只是首次稍慢。
+        shadowContainer.layerContentsRedrawPolicy = .onSetNeedsDisplay
+
         let visual = NSVisualEffectView()
         visual.material = .hudWindow
         visual.blendingMode = .behindWindow
         visual.state = .active
         visual.wantsLayer = true
         visual.layer?.cornerRadius = 24
-        visual.layer?.masksToBounds = true
+        visual.layer?.cornerCurve = .continuous   // iOS-style smooth corner,GPU 合成更省
+        visual.layer?.masksToBounds = true        // 裁内容到圆角内
+        visual.layerContentsRedrawPolicy = .onSetNeedsDisplay
 
         let host = NSHostingView(rootView: HUDRootView(
             viewModel: viewModel,
@@ -208,21 +373,37 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
             host.topAnchor.constraint(equalTo: visual.topAnchor),
             host.bottomAnchor.constraint(equalTo: visual.bottomAnchor),
         ])
-        panel.contentView = visual
+
+        visual.translatesAutoresizingMaskIntoConstraints = false
+        shadowContainer.addSubview(visual)
+        NSLayoutConstraint.activate([
+            visual.leadingAnchor.constraint(equalTo: shadowContainer.leadingAnchor),
+            visual.trailingAnchor.constraint(equalTo: shadowContainer.trailingAnchor),
+            visual.topAnchor.constraint(equalTo: shadowContainer.topAnchor),
+            visual.bottomAnchor.constraint(equalTo: shadowContainer.bottomAnchor),
+        ])
+        panel.contentView = shadowContainer
+    }
+
+    /// shadowContainer 在 viewDidLayout 时把 shadowPath 设成圆角矩形 —— 避免 Core Animation
+    /// 每帧按 alpha 通道算阴影(那个走 offscreen pass,昂贵)。
+    /// 用 NSPanel 的 layout-related 调用挂这个;最简单是在 show() 后手动调一次。
+    private func updateShadowPath() {
+        guard let container = window?.contentView, container.bounds.width > 0 else { return }
+        container.layer?.shadowPath = CGPath(
+            roundedRect: container.bounds,
+            cornerWidth: 24,
+            cornerHeight: 24,
+            transform: nil
+        )
     }
 
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .leftMouseDown, .leftMouseUp]) { [weak self] event in
             guard let self else { return event }
-            if event.type == .leftMouseDown {
-                NSLog("[HUD] mouseDown clickCount=\(event.clickCount) loc=\(event.locationInWindow) in window=\(event.window === self.window)")
-                return event
-            }
-            if event.type == .leftMouseUp {
-                NSLog("[HUD] mouseUp clickCount=\(event.clickCount)")
-                return event
-            }
+            if event.type == .leftMouseDown { return event }
+            if event.type == .leftMouseUp { return event }
             if event.type == .scrollWheel { return self.handleScroll(event) }
             return self.handle(event)
         }
@@ -417,11 +598,7 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
             NSWorkspace.shared.open(url)
             return
         }
-        let urls = item.fileBookmarks.compactMap { data -> URL? in
-            var stale = false
-            return try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-        }
-        for url in urls {
+        for url in BookmarkResolver.resolve(item.fileBookmarks) {
             NSWorkspace.shared.open(url)
         }
     }

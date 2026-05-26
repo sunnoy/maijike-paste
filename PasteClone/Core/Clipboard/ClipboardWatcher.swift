@@ -131,6 +131,7 @@ final class ClipboardWatcher: ObservableObject {
             htmlData: snapshot.htmlData,
             imageData: snapshot.imageData,
             imageFullData: snapshot.imageFullData,
+            thumbnailData: Self.thumbnail(for: snapshot),
             imageText: snapshot.imageText,
             rawPasteboardItems: snapshot.rawPasteboardItems,
             fileBookmarks: snapshot.fileURLs.compactMap { try? $0.bookmarkData() },
@@ -149,6 +150,18 @@ final class ClipboardWatcher: ObservableObject {
         )
         stackHandler?(item)
         NotificationCenter.default.post(name: .clipboardItemCaptured, object: nil)
+    }
+
+    /// 捕获时同步生成缩略图。优先用 imageData(小图,通常已经≤2MB);imageFullData(大图)做兜底。
+    /// 失败/无图返回 nil —— HUD 渲染会 fallback 到原图路径。
+    private static func thumbnail(for snapshot: PasteboardSnapshot) -> Data? {
+        if let data = snapshot.imageData {
+            if let thumb = ThumbnailGenerator.makeThumbnail(from: data) { return thumb }
+        }
+        if let full = snapshot.imageFullData {
+            if let thumb = ThumbnailGenerator.makeThumbnail(from: full) { return thumb }
+        }
+        return nil
     }
 }
 

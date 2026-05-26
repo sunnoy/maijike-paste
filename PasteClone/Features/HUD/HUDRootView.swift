@@ -7,76 +7,39 @@ struct HUDRootView: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            HUDResizeHandle(onResize: { _ in })
-                .frame(height: 6)
-            HUDTopBar(viewModel: viewModel)
-                .frame(height: 38)
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-
-            if viewModel.isPreviewing, let item = viewModel.selectedItem {
-                PreviewRenderer(item: item, mode: .full)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 18)
-            } else {
-                cardScroll
-            }
-        }
-        .animation(.easeInOut(duration: 0.15), value: viewModel.isPreviewing)
-    }
-
-    private var cardScroll: some View {
-        ScrollViewReader { proxy in
-            GeometryReader { geo in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 24) {
-                        if viewModel.items.isEmpty {
-                            emptyState
-                        } else {
-                            ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { idx, item in
-                                HUDCardView(
-                                    item: item,
-                                    index: idx,
-                                    isSelected: idx == viewModel.selectedIndex,
-                                    isMultiSelected: viewModel.multiSelection.contains(item.id),
-                                    availableHeight: geo.size.height
-                                )
-                                .id(item.id)
-                                .contentShape(Rectangle())
-                                .onTapGesture(count: 2) {
-                                    NSLog("[HUD] double-tap idx=\(idx)")
-                                    viewModel.jumpToIndex(idx)
-                                    onCommit()
-                                }
-                                .onTapGesture(count: 1) {
-                                    NSLog("[HUD] single-tap idx=\(idx)")
-                                    viewModel.jumpToIndex(idx)
-                                }
-                                .contextMenu {
-                                    ItemContextMenu(
-                                        item: item,
-                                        pinboards: viewModel.pinboards,
-                                        frontmostAppName: NSWorkspace.shared.frontmostApplication?.localizedName
-                                    ) { action in
-                                        handleItemAction(action, on: item)
-                                    }
-                                }
-                            }
-                        }
-                    }
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 0) {
+                HUDResizeHandle(onResize: { _ in })
+                    .frame(height: 6)
+                HUDTopBar(viewModel: viewModel)
+                    .frame(height: 38)
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 20)
-                    .padding(.top, 2)
-                }
-                .onChange(of: viewModel.selectedIndex) { _, newValue in
-                    guard viewModel.items.indices.contains(newValue) else { return }
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        proxy.scrollTo(viewModel.items[newValue].id, anchor: .center)
-                    }
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+
+                if viewModel.isPreviewing, let item = viewModel.selectedItem {
+                    PreviewRenderer(item: item, mode: .full)
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 18)
+                } else if viewModel.items.isEmpty {
+                    emptyState
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    // 卡片墙走 AppKit NSCollectionView + Diffable Data Source。
+                    // SwiftUI 只承担 cell 内部内容渲染,列表容器、复用、选中态、滚动全在 AppKit。
+                    HUDCollectionRepresentable(
+                        viewModel: viewModel,
+                        onCommit: onCommit,
+                        onItemAction: handleItemAction(_:on:)
+                    )
                 }
             }
+            .animation(.easeInOut(duration: 0.15), value: viewModel.isPreviewing)
+            #if DEBUG
+            DebugFPSView()
+                .padding(.top, 8)
+                .padding(.trailing, 8)
+            #endif
         }
     }
 
@@ -170,11 +133,7 @@ struct HUDRootView: View {
                 NSWorkspace.shared.open(urlsToOpen, withApplicationAt: appURL, configuration: cfg)
             }
         case .revealInFinder:
-            let urls = item.fileBookmarks.compactMap { data -> URL? in
-                var stale = false
-                return try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-            }
-            if let url = urls.first {
+            if let url = BookmarkResolver.resolve(item.fileBookmarks).first {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
         }
@@ -190,13 +149,7 @@ struct HUDRootView: View {
 
     /// 解析 item.fileBookmarks 拿到第一个可用的 URL
     private func firstResolvedFileURL(for item: ClipboardItem) -> URL? {
-        for data in item.fileBookmarks {
-            var stale = false
-            if let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
-                return url
-            }
-        }
-        return nil
+        BookmarkResolver.resolve(item.fileBookmarks).first
     }
 }
 

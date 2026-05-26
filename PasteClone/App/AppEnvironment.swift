@@ -137,5 +137,8 @@ final class AppEnvironment {
             }
         }
         NSLog("[PasteClone] bootstrap done, ready")
+
+        // 启动后 3s 起步,把没有缩略图的存量 item 后台补全 —— HUD 卡片墙从此都走 thumbnail 渲染。
+        ThumbnailBackfill.scheduleIfNeeded(context: context)
     }
 }

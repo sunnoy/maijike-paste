@@ -5,15 +5,26 @@ import Foundation
 final class AppColorExtractor {
     static let shared = AppColorExtractor()
 
-    private var cache: [String: NSColor] = [:]
-    private let fallback = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.18, alpha: 1)
+    /// 每个 bundleID 的所有派生属性一次性算好缓存,HUD body 内 0 计算
+    struct Entry {
+        let color: NSColor
+        /// 卡片头部文字配色:深底白字 / 亮底黑字
+        let onColor: NSColor
+        /// app 图标(可能 nil)
+        let icon: NSImage?
+    }
+
+    private var cache: [String: Entry] = [:]
+    private let fallbackColor = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.18, alpha: 1)
+    private lazy var fallbackEntry = Entry(color: fallbackColor, onColor: Self.onColor(for: fallbackColor), icon: nil)
     private let persistenceKey = "appColorCache.v1"
 
     /// 启动时加载持久化的 bundleID → hex 映射，避免首次访问时算 dominantColor 卡顿
     private init() {
         if let stored = UserDefaults.standard.dictionary(forKey: persistenceKey) as? [String: UInt] {
             for (bundleID, hex) in stored {
-                cache[bundleID] = NSColor(srgbHex: UInt32(hex))
+                let c = NSColor(srgbHex: UInt32(hex))
+                cache[bundleID] = Entry(color: c, onColor: Self.onColor(for: c), icon: nil)
             }
         }
     }
@@ -53,34 +64,56 @@ final class AppColorExtractor {
     ]
 
     func color(forBundleID bundleID: String?) -> NSColor {
-        guard let bundleID, !bundleID.isEmpty else { return fallback }
-        if let cached = cache[bundleID] { return cached }
-        if let verified = verifiedPalette[bundleID] {
-            cache[bundleID] = verified
-            persist(bundleID, color: verified)
-            return verified
-        }
-
-        let icon: NSImage?
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            icon = NSWorkspace.shared.icon(forFile: url.path)
-        } else if let runningIcon = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.icon {
-            icon = runningIcon
-        } else {
-            icon = nil
-        }
-        let color = icon.flatMap(Self.dominantColor(of:)) ?? fallback
-        cache[bundleID] = color
-        persist(bundleID, color: color)
-        return color
+        entry(forBundleID: bundleID).color
     }
 
     func icon(forBundleID bundleID: String?) -> NSImage? {
-        guard let bundleID, !bundleID.isEmpty else { return nil }
+        entry(forBundleID: bundleID).icon
+    }
+
+    /// HUD 卡片头部文字颜色（缓存好,避免 body 内重算亮度）
+    func onColor(forBundleID bundleID: String?) -> NSColor {
+        entry(forBundleID: bundleID).onColor
+    }
+
+    /// 主入口:一次性把 color + onColor + icon 全部填好并落 cache。
+    func entry(forBundleID bundleID: String?) -> Entry {
+        guard let bundleID, !bundleID.isEmpty else { return fallbackEntry }
+        if let cached = cache[bundleID], cached.icon != nil { return cached }
+        // 之前 init 只恢复了 color,这里如果 icon 还没填充就走完整流程一次
+        if let verified = verifiedPalette[bundleID] {
+            let icon = lookupIcon(for: bundleID)
+            let entry = Entry(color: verified, onColor: Self.onColor(for: verified), icon: icon)
+            cache[bundleID] = entry
+            persist(bundleID, color: verified)
+            return entry
+        }
+        let icon = lookupIcon(for: bundleID)
+        let color: NSColor
+        if let cached = cache[bundleID] {
+            color = cached.color
+        } else {
+            color = icon.flatMap(Self.dominantColor(of:)) ?? fallbackColor
+        }
+        let entry = Entry(color: color, onColor: Self.onColor(for: color), icon: icon)
+        cache[bundleID] = entry
+        persist(bundleID, color: color)
+        return entry
+    }
+
+    /// 仅做"按 bundleID 找 NSImage"的工作,不算色。
+    private func lookupIcon(for bundleID: String) -> NSImage? {
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             return NSWorkspace.shared.icon(forFile: url.path)
         }
         return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.icon
+    }
+
+    /// 根据底色算"上面应该用黑字还是白字"。用 sRGB 加权亮度。
+    private static func onColor(for background: NSColor) -> NSColor {
+        let ns = background.usingColorSpace(.sRGB) ?? .white
+        let lum = 0.299 * ns.redComponent + 0.587 * ns.greenComponent + 0.114 * ns.blueComponent
+        return lum > 0.6 ? NSColor(white: 0, alpha: 0.85) : .white
     }
 
     private static func dominantColor(of image: NSImage) -> NSColor? {

@@ -13,7 +13,11 @@ final class HUDPanel: NSPanel {
         )
         self.isOpaque = false
         self.backgroundColor = .clear
-        self.hasShadow = true
+        // 关闭 NSWindow 自带的系统阴影 —— 它根据 window frame 画,不跟 contentView.layer transform 走,
+        // dismiss 时 layer 沉下去阴影还停在原地,视觉上就是"一个透明框框留在屏幕上"。
+        // 改成在 contentView 的 layer 上自己画阴影(HUDWindowController.embedSwiftUI),
+        // 这样阴影会跟 layer transform 一起平移/消失。
+        self.hasShadow = false
         // 用 statusBar level（接近 menu bar 高度，能压在 Dock 之上，但不像 ShieldingWindow
         // 那样高到禁用鼠标事件）。原版 Paste 实测在 NSStatusWindowLevel 附近。
         self.level = NSWindow.Level(Int(CGWindowLevelForKey(.statusWindow)))
@@ -23,9 +27,11 @@ final class HUDPanel: NSPanel {
         // Make the panel actually accept becoming key so windowDidResignKey fires.
         self.becomesKeyOnlyIfNeeded = false
         self.worksWhenModal = true
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .transient]
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .transient, .ignoresCycle]
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
-        self.animationBehavior = .utilityWindow
+        // animationBehavior 设为 .none —— show()/dismiss() 由 layer transform + CASpringAnimation
+        // 自己驱动,不需要 AppKit 给我们再加一次默认的 fade-in/out。
+        self.animationBehavior = .none
     }
 }

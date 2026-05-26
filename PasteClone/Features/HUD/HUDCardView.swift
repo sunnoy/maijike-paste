@@ -1,57 +1,48 @@
 import AppKit
+import ImageIO
 import SwiftUI
+
+/// HUDCardView 每次 body 都会被调用,RelativeDateTimeFormatter 内部维护 locale / calendar /
+/// data cache,实例化非常重 —— 全局共享一个实例,所有卡片复用。
+/// Formatter 在 macOS 实测线程安全,关掉 Swift 6 strict-concurrency 检查。
+nonisolated(unsafe) private let sharedRelativeFormatter: RelativeDateTimeFormatter = {
+    let f = RelativeDateTimeFormatter()
+    f.unitsStyle = .full
+    return f
+}()
 
 struct HUDCardView: View {
     let item: ClipboardItem
     let index: Int
-    let isSelected: Bool
-    let isMultiSelected: Bool
-    /// HUD ScrollView 可用高度。卡片高度=该值减去 padding；宽度按宽高比缩放。
-    var availableHeight: CGFloat = 0
+    /// 卡片实际宽高 —— 由外层 NSCollectionViewItem 在 configure 时传入精确尺寸。
+    /// 不用 GeometryReader 包,避免 SwiftUI 每次外层 layout 变更都重新算 size + 重建 contentBody。
+    let cardSize: CGSize
     /// Color 卡片显示格式：0=HEX, 1=RGB, 2=HSB
     @State private var colorFormatIndex: Int = 0
 
-    /// 卡片基准比例 (w/h) —— compact 比例略矮，正常比例瘦高
-    private var aspectRatio: CGFloat {
-        AppSettings.shared.compactMode ? (140.0 / 130.0) : (200.0 / 195.0)
-    }
-
-    /// 卡片最小/最大高度（防止极端值）
-    private var minH: CGFloat { 120 }
-    private var maxH: CGFloat { 520 }
-
-    private var cardSize: CGSize {
-        // ScrollView 自带 padding 22，扣掉得到卡片真实高度
-        let h = max(minH, min(maxH, availableHeight - 22))
-        // availableHeight==0 时（未测量）退回原来的默认尺寸
-        if availableHeight <= 0 {
-            return AppSettings.shared.compactMode
-                ? CGSize(width: 140, height: 130)
-                : CGSize(width: 200, height: 195)
-        }
-        return CGSize(width: h * aspectRatio, height: h)
-    }
-
-    /// 内容区高度（卡片高度 - 头 58 - 底 28）—— 给文字 lineLimit / 文件列表条数用
-    private var contentHeight: CGFloat {
-        max(0, cardSize.height - 58 - 28)
-    }
-
-    /// 文字卡片可显示行数：内容区每行约 18pt，留 2 行作 padding
-    private var textLineLimit: Int {
-        max(3, Int(contentHeight / 18))
-    }
-
-    /// 文件卡片可显示条数：每行 22pt
-    private var fileRowLimit: Int {
-        max(2, Int(contentHeight / 22))
-    }
-
     var body: some View {
+        cardBody(size: cardSize)
+    }
+
+    private func contentHeight(for size: CGSize) -> CGFloat {
+        max(0, size.height - 58 - 28)
+    }
+
+    private func textLineLimit(for size: CGSize) -> Int {
+        max(3, Int(contentHeight(for: size) / 18))
+    }
+
+    private func fileRowLimit(for size: CGSize) -> Int {
+        max(2, Int(contentHeight(for: size) / 22))
+    }
+
+    @ViewBuilder
+    private func cardBody(size: CGSize) -> some View {
         let bundleID = item.sourceBundleID
-        let appColor = Color(nsColor: AppColorExtractor.shared.color(forBundleID: bundleID))
-        let icon = AppColorExtractor.shared.icon(forBundleID: bundleID)
-        let onColor: Color = textColor(on: appColor)
+        let entry = AppColorExtractor.shared.entry(forBundleID: bundleID)
+        let appColor = Color(nsColor: entry.color)
+        let icon = entry.icon
+        let onColor = Color(nsColor: entry.onColor)
 
         VStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
@@ -77,7 +68,7 @@ struct HUDCardView: View {
             }
             .frame(height: 58)
 
-            contentBody(onColor: .primary)
+            contentBody(size: size, onColor: .primary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Color.white.opacity(0.98))
 
@@ -94,23 +85,12 @@ struct HUDCardView: View {
             .frame(height: 28)
             .background(Color.white.opacity(0.98))
         }
-        .frame(width: cardSize.width, height: cardSize.height)
+        .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isSelected ? Color.accentColor : Color.black.opacity(0.08),
-                        lineWidth: isSelected ? 3 : 0.5)
+                .stroke(Color.black.opacity(0.08), lineWidth: 0.5)
         )
-        .overlay(alignment: .topTrailing) {
-            if isMultiSelected {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 18))
-                    .foregroundStyle(.white, Color.accentColor)
-                    .padding(8)
-            }
-        }
-        .shadow(color: .black.opacity(isSelected ? 0.34 : 0.16), radius: isSelected ? 10 : 5, y: 2)
-        .animation(.easeOut(duration: 0.12), value: isSelected)
     }
 
     @ViewBuilder
@@ -118,7 +98,6 @@ struct HUDCardView: View {
         if let icon {
             Image(nsImage: icon)
                 .resizable()
-                .interpolation(.high)
                 .frame(width: 56, height: 56)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
@@ -164,17 +143,20 @@ struct HUDCardView: View {
     }
 
     private var timeAgo: String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return formatter.localizedString(for: item.createdAt, relativeTo: .now)
+        sharedRelativeFormatter.localizedString(for: item.createdAt, relativeTo: .now)
     }
 
     private var metaText: String {
         switch item.primaryKind {
         case .image:
+            // 直接读 CGImage 的 pixel 宽高(走 NSCache 命中,几乎零成本)
+            // 注意:缩略图的 pixel 是缩放后的,所以仍优先看原图 metadata
             if let data = item.imageFullData ?? item.imageData,
-               let img = NSImage(data: data) {
-                return "\(Int(img.size.width)) × \(Int(img.size.height))"
+               let src = CGImageSourceCreateWithData(data as CFData, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int {
+                return "\(w) × \(h)"
             }
             return "Image"
         case .file:
@@ -191,16 +173,25 @@ struct HUDCardView: View {
     }
 
     @ViewBuilder
-    private func contentBody(onColor: Color) -> some View {
+    private func contentBody(size: CGSize, onColor: Color) -> some View {
         switch item.primaryKind {
         case .image:
-            if let data = item.imageData ?? item.imageFullData,
-               let img = NSImage(data: data) {
+            // 优先走 thumbnailData(捕获时已生成 512pt HEIC,NSCache 命中后零成本);
+            // 老存量(没缩略图)fallback 到原图,后台 worker 会逐步补全。
+            if let thumb = item.thumbnailData, let img = ThumbnailGenerator.nsImage(from: thumb) {
                 ZStack {
                     CheckerboardBackground()
                     Image(nsImage: img)
                         .resizable()
-                        .interpolation(.high)
+                        .scaledToFit()
+                        .padding(9)
+                }
+            } else if let data = item.imageData ?? item.imageFullData,
+                      let img = NSImage(data: data) {
+                ZStack {
+                    CheckerboardBackground()
+                    Image(nsImage: img)
+                        .resizable()
                         .scaledToFit()
                         .padding(9)
                 }
@@ -209,7 +200,7 @@ struct HUDCardView: View {
             }
         case .file:
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(resolvedURLs().prefix(fileRowLimit), id: \.self) { url in
+                ForEach(resolvedURLs().prefix(fileRowLimit(for: size)), id: \.self) { url in
                     HStack(spacing: 6) {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                             .resizable()
@@ -228,7 +219,7 @@ struct HUDCardView: View {
             VStack {
                 Spacer()
                 Image(systemName: "safari")
-                    .font(.system(size: max(36, min(72, contentHeight * 0.4)), weight: .light))
+                    .font(.system(size: max(36, min(72, contentHeight(for: size) * 0.4)), weight: .light))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -248,7 +239,7 @@ struct HUDCardView: View {
         default:
             Text(item.plainText ?? item.preview)
                 .font(.system(size: 13))
-                .lineLimit(textLineLimit)
+                .lineLimit(textLineLimit(for: size))
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.horizontal, 14)
@@ -257,40 +248,33 @@ struct HUDCardView: View {
     }
 
     private func resolvedURLs() -> [URL] {
-        item.fileBookmarks.compactMap { data in
-            var stale = false
-            return try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-        }
-    }
-
-    private func textColor(on background: Color) -> Color {
-        let ns = NSColor(background).usingColorSpace(.sRGB) ?? .white
-        let lum = 0.299 * ns.redComponent + 0.587 * ns.greenComponent + 0.114 * ns.blueComponent
-        return lum > 0.6 ? Color.black.opacity(0.85) : Color.white
+        BookmarkResolver.resolve(item.fileBookmarks)
     }
 }
 
 private struct CheckerboardBackground: View {
     var squareSize: CGFloat = 9
 
-    var body: some View {
-        Canvas { context, size in
-            let light = Color.white.opacity(0.96)
-            let dark = Color.black.opacity(0.08)
-            let columns = Int(ceil(size.width / squareSize))
-            let rows = Int(ceil(size.height / squareSize))
+    /// 进程级静态 tile —— 一次生成 2×2(18×18 像素)的棋盘图,所有卡片复用平铺。
+    /// 比每帧用 SwiftUI Canvas 重建数百个 path 便宜两个数量级。
+    private static let tile: Image = {
+        let s = 9   // 单格像素
+        let bmp = NSImage(size: NSSize(width: s * 2, height: s * 2))
+        bmp.lockFocus()
+        let light = NSColor.white.withAlphaComponent(0.96)
+        let dark = NSColor.black.withAlphaComponent(0.08)
+        light.setFill()
+        NSRect(x: 0, y: 0, width: s, height: s).fill()
+        NSRect(x: s, y: s, width: s, height: s).fill()
+        dark.setFill()
+        NSRect(x: s, y: 0, width: s, height: s).fill()
+        NSRect(x: 0, y: s, width: s, height: s).fill()
+        bmp.unlockFocus()
+        return Image(nsImage: bmp)
+    }()
 
-            for row in 0...rows {
-                for column in 0...columns {
-                    let rect = CGRect(
-                        x: CGFloat(column) * squareSize,
-                        y: CGFloat(row) * squareSize,
-                        width: squareSize,
-                        height: squareSize
-                    )
-                    context.fill(Path(rect), with: .color((row + column).isMultiple(of: 2) ? light : dark))
-                }
-            }
-        }
+    var body: some View {
+        Self.tile
+            .resizable(resizingMode: .tile)
     }
 }
