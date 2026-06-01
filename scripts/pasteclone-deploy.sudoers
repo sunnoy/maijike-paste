@@ -1,0 +1,4 @@
+# Allow user `lirui` to deploy PasteClone.app into /Applications without password.
+# Scope: only the three commands below, only targeting /Applications/PasteClone.app.
+# Install via scripts/install-sudoers.sh — never copy by hand.
+lirui ALL=(root) NOPASSWD: /bin/rm -rf /Applications/PasteClone.app, /bin/cp -R * /Applications/PasteClone.app, /usr/bin/xattr -dr com.apple.quarantine /Applications/PasteClone.app

@@ -38,7 +38,7 @@ CERT_DIR=$HOME/.pasteclone-signing
 CERT_CRT="$CERT_DIR/pc.crt"
 CERT_KEY="$CERT_DIR/pc.key"
 ENT="$REPO/PasteClone/Resources/PasteClone.local.entitlements"
-DEST=~/Applications/PasteClone.app
+DEST=/Applications/PasteClone.app
 # DerivedData 路径会带 Xcode 生成的 hash 后缀，xcodebuild 自己知道，不要硬写
 
 die() { echo "❌ $*" >&2; exit 1; }
@@ -107,15 +107,16 @@ if [[ "$DEPLOY" -eq 0 ]]; then
     exit 0
 fi
 
-log "deploying to $DEST"
+log "deploying to $DEST (sudo required for /Applications)"
 pkill -f "PasteClone.app/Contents/MacOS/PasteClone" 2>/dev/null || true
 # Wait for process to actually exit so rm -rf doesn't race
 for _ in 1 2 3 4 5; do
     pgrep -qf "PasteClone.app/Contents/MacOS/PasteClone" || break
     sleep 0.3
 done
-rm -rf "$DEST"
-cp -R "$APP" "$DEST"
+sudo rm -rf "$DEST"
+sudo cp -R "$APP" "$DEST"
+sudo xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 
 log "designated requirement:"
 codesign -d --requirements - "$DEST" 2>&1 | tail -1

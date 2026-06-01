@@ -126,14 +126,13 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        // 物理参数:接近原版 SwiftUI .spring(response: 0.45, dampingFraction: 0.86)
-        // —— 快进慢停,几乎不过冲。
+        // 物理参数:加快至接近原版 Paste 的入场速度,settlingDuration ≈ 0.18s。
         let slide = CASpringAnimation(keyPath: "transform.translation.y")
         slide.fromValue = -offset
         slide.toValue = 0
         slide.mass = 1
-        slide.stiffness = 220
-        slide.damping = 28
+        slide.stiffness = 500
+        slide.damping = 36
         slide.initialVelocity = 0
         slide.duration = slide.settlingDuration
         slide.fillMode = .both
@@ -142,7 +141,7 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 0
         fade.toValue = 1
-        fade.duration = 0.22
+        fade.duration = 0.09
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         fade.fillMode = .both
         fade.isRemovedOnCompletion = true
@@ -210,14 +209,13 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         let slide = CASpringAnimation(keyPath: "transform.translation.y")
         slide.fromValue = 0
         slide.toValue = -offset
-        // 下降参数:慢启动 + 持续匀加速 + 末段平稳,体感接近"沉下去"而不是"弹走"。
-        //   - stiffness 90:很软的弹簧,前段几乎线性加速,不会"嘣"一下
-        //   - damping 18:中等阻尼,配 stiffness 90 → 临界附近,不过冲
-        //   - mass 1.4:稍重 → 起步更柔
-        // 实测 settlingDuration ≈ 0.75-0.85s,视觉上是"缓缓沉下去"
-        slide.mass = 1.4
-        slide.stiffness = 90
-        slide.damping = 18
+        // 下降参数:加快至接近原版 Paste 的出场速度,settlingDuration ≈ 0.20s
+        //   - stiffness 420:硬弹簧,起步快
+        //   - damping 32:接近临界,不过冲
+        //   - mass 1.0:轻,响应迅速
+        slide.mass = 1.0
+        slide.stiffness = 420
+        slide.damping = 32
         slide.initialVelocity = 0
         slide.duration = slide.settlingDuration
         slide.fillMode = .forwards
