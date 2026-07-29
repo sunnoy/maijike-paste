@@ -4,6 +4,7 @@ import SwiftUI
 struct HUDRootView: View {
     @Bindable var viewModel: HUDViewModel
     let onCommit: () -> Void
+    var onPasteItem: ((ClipboardItem) -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
@@ -30,6 +31,13 @@ struct HUDRootView: View {
                     HUDCollectionRepresentable(
                         viewModel: viewModel,
                         onCommit: onCommit,
+                        onPasteItem: { item in
+                            if let onPasteItem {
+                                onPasteItem(item)
+                            } else {
+                                onCommit()
+                            }
+                        },
                         onItemAction: handleItemAction(_:on:)
                     )
                 }
@@ -464,6 +472,7 @@ private struct SearchFilterPanel: View {
         }
         .frame(width: 360)
         .padding(16)
+        .onAppear { viewModel.ensureSourceApps() }
     }
 
     private func filterSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

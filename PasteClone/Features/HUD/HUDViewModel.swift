@@ -15,10 +15,12 @@ final class HUDViewModel {
     var isSearching: Bool = false
     var isPreviewing: Bool = false
     var isFilterPanelPresented: Bool = false
+    var canLoadMore: Bool = false
 
     /// items 的 id → index 查表,O(1) 替换 firstIndex(where:) 线性扫。
     /// 每次 items 重新赋值后同步重建。
     private var itemIndex: [UUID: Int] = [:]
+    private var fetchLimit: Int = SearchService.defaultPageSize
 
     func indexOfItem(id: UUID) -> Int? { itemIndex[id] }
 
@@ -32,11 +34,42 @@ final class HUDViewModel {
         reload()
     }
 
+    /// HUD 弹出前的轻量复位。返回是否还需要在出窗前同步 reload
+    ///（搜索/筛选态下内存里的 items 与默认列表不一致，不能拿来当首帧热缓存）。
+    @discardableResult
+    func prepareForShow() -> Bool {
+        debounceTask?.cancel()
+        let hadActiveFilter =
+            !query.text.isEmpty
+            || !query.kinds.isEmpty
+            || query.sourceBundleID != nil
+            || query.dateFilter != nil
+            || query.favoritesOnly
+
+        query.text = ""
+        query.kinds.removeAll()
+        query.sourceBundleID = nil
+        query.dateFilter = nil
+        query.favoritesOnly = false
+        isFilterPanelPresented = false
+        isSearching = false
+        isPreviewing = false
+        multiSelection.removeAll()
+        selectedIndex = 0
+        selectionAnchorIndex = 0
+        fetchLimit = SearchService.defaultPageSize
+        return hadActiveFilter
+    }
+
     func reload() {
         let signpost = HUDSignpost.begin(.hudReload)
         defer { HUDSignpost.end(.hudReload, signpost) }
-        sourceApps = search.sourceApps()
-        items = search.search(query)
+        // sourceApps 只在过滤面板打开时算，避免每次 HUD 弹出扫全表。
+        if isFilterPanelPresented {
+            sourceApps = search.sourceApps()
+        }
+        items = search.search(query, limit: fetchLimit)
+        canLoadMore = items.count >= fetchLimit
         rebuildIndex()
         if items.isEmpty {
             selectedIndex = 0
@@ -45,6 +78,23 @@ final class HUDViewModel {
             selectedIndex = min(selectedIndex, items.count - 1)
             selectionAnchorIndex = min(selectionAnchorIndex, items.count - 1)
         }
+    }
+
+    func ensureSourceApps() {
+        if sourceApps.isEmpty {
+            sourceApps = search.sourceApps()
+        }
+    }
+
+    /// 滚近末尾时再拉一页。
+    func loadMoreIfNeeded(currentIndex: Int) {
+        guard canLoadMore, currentIndex >= items.count - 8 else { return }
+        fetchLimit += SearchService.pageIncrement
+        let keepSelection = selectedIndex
+        items = search.search(query, limit: fetchLimit)
+        canLoadMore = items.count >= fetchLimit
+        rebuildIndex()
+        selectedIndex = min(keepSelection, max(0, items.count - 1))
     }
 
     private func rebuildIndex() {
@@ -136,6 +186,7 @@ final class HUDViewModel {
         guard !items.isEmpty else { return }
         selectedIndex = max(0, min(items.count - 1, selectedIndex + delta))
         selectionAnchorIndex = selectedIndex
+        loadMoreIfNeeded(currentIndex: selectedIndex)
     }
 
     func extendSelection(by delta: Int) {

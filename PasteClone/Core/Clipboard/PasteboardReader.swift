@@ -1,32 +1,49 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 import Vision
 
 protocol PasteboardReading: AnyObject {
-    func snapshot(from pasteboard: NSPasteboard, hints: PasteboardHints) -> PasteboardSnapshot?
+    /// 主线程：只做 pasteboard 拷贝，不做缩略图 / OCR / 重序列化。
+    func captureDraft(from pasteboard: NSPasteboard, hints: PasteboardHints) -> PasteboardDraft?
 }
 
 extension PasteboardReading {
-    func snapshot(from pasteboard: NSPasteboard) -> PasteboardSnapshot? {
-        snapshot(from: pasteboard, hints: PasteboardHints(pasteboard: pasteboard))
+    func captureDraft(from pasteboard: NSPasteboard) -> PasteboardDraft? {
+        captureDraft(from: pasteboard, hints: PasteboardHints(pasteboard: pasteboard))
     }
 }
 
-final class PasteboardReader: PasteboardReading {
-    private let thumbnailMaxBytes = 256 * 1024
+/// 主线程从 NSPasteboard 抠出来的原始字节；可安全丢到后台做重活。
+struct PasteboardDraft: Sendable {
+    let capturedAt: Date
+    let sourceBundleID: String?
+    let sourceAppName: String?
+    let kinds: Set<ClipboardKind>
+    let plainText: String?
+    let rtfData: Data?
+    let htmlData: Data?
+    /// 剪贴板原始 TIFF/PNG（尚未转码）
+    let rawImageData: Data?
+    let fileURLs: [URL]
+    let webURL: URL?
+    let colorHex: String?
+    let rawPasteboardItems: [[String: Data]]
+    /// 捕获瞬间的屏幕 scale，后台缩略图用（避免碰 NSScreen）
+    let screenScale: CGFloat
+}
 
-    func snapshot(from pasteboard: NSPasteboard, hints: PasteboardHints) -> PasteboardSnapshot? {
+final class PasteboardReader: PasteboardReading {
+    func captureDraft(from pasteboard: NSPasteboard, hints: PasteboardHints) -> PasteboardDraft? {
         guard pasteboard.pasteboardItems?.isEmpty == false else { return nil }
 
         var kinds: Set<ClipboardKind> = []
         var plainText: String?
         var rtfData: Data?
         var htmlData: Data?
-        var imageData: Data?
-        var imageFullData: Data?
-        var imageText: String?
+        var rawImageData: Data?
         var fileURLs: [URL] = []
         var webURL: URL?
         var colorHex: String?
@@ -36,14 +53,9 @@ final class PasteboardReader: PasteboardReading {
             kinds.insert(.file)
         }
 
-        if let tiff = pasteboard.data(forType: .tiff) ?? pasteboard.data(forType: .png) {
-            if let rep = NSBitmapImageRep(data: tiff),
-               let png = rep.representation(using: .png, properties: [:]) {
-                imageFullData = png
-                imageData = makeThumbnail(from: png) ?? png
-                imageText = recognizeText(in: png)
-                kinds.insert(.image)
-            }
+        if let imageBytes = pasteboard.data(forType: .tiff) ?? pasteboard.data(forType: .png) {
+            rawImageData = imageBytes
+            kinds.insert(.image)
         }
 
         if let rtfd = pasteboard.data(forType: .rtfd) {
@@ -65,7 +77,7 @@ final class PasteboardReader: PasteboardReading {
             webURL = url
             kinds.insert(.link)
         } else if let str = pasteboard.string(forType: .string),
-                  let detected = detectURL(in: str) {
+                  let detected = Self.detectURL(in: str) {
             webURL = detected
             kinds.insert(.link)
         }
@@ -80,13 +92,12 @@ final class PasteboardReader: PasteboardReading {
         }
 
         if let color = NSColor(from: pasteboard) {
-            colorHex = color.usingColorSpace(.sRGB).map { hexString(from: $0) }
+            colorHex = color.usingColorSpace(.sRGB).map { Self.hexString(from: $0) }
             kinds.insert(.color)
         }
 
         guard !kinds.isEmpty else { return nil }
 
-        // Prefer declared source from nspasteboard.com protocol if present.
         let declaredBundleID = hints.declaredSourceBundleID
         let frontmost = NSWorkspace.shared.frontmostApplication
         let sourceBundleID: String?
@@ -102,19 +113,10 @@ final class PasteboardReader: PasteboardReading {
             sourceAppName = frontmost?.localizedName
         }
 
-        let hash = Self.contentHash(
-            plainText: plainText,
-            rtfData: rtfData,
-            htmlData: htmlData,
-            imageFullData: imageFullData,
-            fileURLs: fileURLs,
-            webURL: webURL,
-            colorHex: colorHex
-        )
+        // 主线程只浅拷贝各 UTI 的 Data；大图的 plist 打包放到后台。
+        let rawItems = Self.copyRawItems(pasteboard.pasteboardItems ?? [])
 
-        let rawData = Self.serializeRawItems(pasteboard.pasteboardItems ?? [])
-
-        return PasteboardSnapshot(
+        return PasteboardDraft(
             capturedAt: .now,
             sourceBundleID: sourceBundleID,
             sourceAppName: sourceAppName,
@@ -122,67 +124,91 @@ final class PasteboardReader: PasteboardReading {
             plainText: plainText,
             rtfData: rtfData,
             htmlData: htmlData,
-            imageData: imageData,
-            imageFullData: imageFullData,
-            imageText: imageText,
+            rawImageData: rawImageData,
             fileURLs: fileURLs,
             webURL: webURL,
             colorHex: colorHex,
-            contentHash: hash,
-            rawPasteboardItems: rawData
+            rawPasteboardItems: rawItems,
+            screenScale: NSScreen.main?.backingScaleFactor ?? 2.0
         )
     }
 
-    /// Serialise the entire `[NSPasteboardItem]` tree (all UTIs) to a binary plist.
-    /// Mirrors Paste 6.5.2's `ZRAWPASTEBOARDITEMS` so paste-back is lossless
-    /// even for unknown / custom UTIs.
-    static func serializeRawItems(_ items: [NSPasteboardItem]) -> Data? {
-        guard !items.isEmpty else { return nil }
-        var serialized: [[String: Data]] = []
-        for item in items {
-            var dict: [String: Data] = [:]
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    dict[type.rawValue] = data
+    /// 后台：转码 / 缩略图 / 尺寸 / hash / 序列化。不含 OCR（OCR 另开任务）。
+    static func enrich(_ draft: PasteboardDraft) -> PasteboardSnapshot {
+        var imageData: Data?
+        var imageFullData: Data?
+        var imagePixelWidth = 0
+        var imagePixelHeight = 0
+
+        if let raw = draft.rawImageData {
+            if let png = Self.pngData(from: raw) {
+                imageFullData = png
+                imageData = ThumbnailGenerator.makeThumbnail(from: png, scale: draft.screenScale) ?? Self.downscaleIfNeeded(png)
+                if let dims = Self.imageDimensions(from: png) {
+                    imagePixelWidth = dims.width
+                    imagePixelHeight = dims.height
+                }
+            } else {
+                // 无法转 PNG 时仍保留原字节，避免丢图
+                imageFullData = raw
+                imageData = ThumbnailGenerator.makeThumbnail(from: raw, scale: draft.screenScale) ?? raw
+                if let dims = Self.imageDimensions(from: raw) {
+                    imagePixelWidth = dims.width
+                    imagePixelHeight = dims.height
                 }
             }
-            if !dict.isEmpty {
-                serialized.append(dict)
-            }
         }
-        return try? PropertyListSerialization.data(fromPropertyList: serialized, format: .binary, options: 0)
-    }
 
-    static func deserializeRawItems(_ data: Data) -> [NSPasteboardItem] {
-        guard let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-              let array = raw as? [[String: Data]] else { return [] }
-        return array.map { dict in
-            let item = NSPasteboardItem()
-            for (typeRaw, payload) in dict {
-                item.setData(payload, forType: NSPasteboard.PasteboardType(typeRaw))
-            }
-            return item
+        let hash = contentHash(
+            plainText: draft.plainText,
+            rtfData: draft.rtfData,
+            htmlData: draft.htmlData,
+            imageFullData: imageFullData,
+            fileURLs: draft.fileURLs,
+            webURL: draft.webURL,
+            colorHex: draft.colorHex
+        )
+
+        // 超大剪贴板跳过整树序列化，避免主存翻倍；粘贴仍可用 typed 字段回写。
+        let rawSerialized: Data?
+        let rawBytes = draft.rawPasteboardItems.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } }
+        if rawBytes <= 8 * 1024 * 1024 {
+            rawSerialized = try? PropertyListSerialization.data(
+                fromPropertyList: draft.rawPasteboardItems,
+                format: .binary,
+                options: 0
+            )
+        } else {
+            rawSerialized = nil
         }
+
+        return PasteboardSnapshot(
+            capturedAt: draft.capturedAt,
+            sourceBundleID: draft.sourceBundleID,
+            sourceAppName: draft.sourceAppName,
+            kinds: draft.kinds,
+            plainText: draft.plainText,
+            rtfData: draft.rtfData,
+            htmlData: draft.htmlData,
+            imageData: imageData,
+            imageFullData: imageFullData,
+            imageText: nil,
+            imagePixelWidth: imagePixelWidth,
+            imagePixelHeight: imagePixelHeight,
+            fileURLs: draft.fileURLs,
+            webURL: draft.webURL,
+            colorHex: draft.colorHex,
+            contentHash: hash,
+            rawPasteboardItems: rawSerialized
+        )
     }
 
-    private func makeThumbnail(from png: Data) -> Data? {
-        guard png.count > thumbnailMaxBytes,
-              let image = NSImage(data: png) else { return png.count <= thumbnailMaxBytes ? png : nil }
-        let targetSize = NSSize(width: 512, height: 512)
-        let scale = min(targetSize.width / image.size.width, targetSize.height / image.size.height, 1)
-        let newSize = NSSize(width: image.size.width * scale, height: image.size.height * scale)
-        let thumb = NSImage(size: newSize)
-        thumb.lockFocus()
-        image.draw(in: NSRect(origin: .zero, size: newSize))
-        thumb.unlockFocus()
-        guard let tiff = thumb.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [.compressionFactor: 0.8])
-    }
-
-    private func recognizeText(in png: Data) -> String? {
-        guard let image = NSImage(data: png),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    /// 后台 OCR；失败返回 nil。
+    static func recognizeText(in imageData: Data) -> String? {
+        guard let src = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, [
+                  kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else {
             return nil
         }
         let request = VNRecognizeTextRequest()
@@ -203,7 +229,54 @@ final class PasteboardReader: PasteboardReading {
         }
     }
 
-    private func detectURL(in text: String) -> URL? {
+    static func deserializeRawItems(_ data: Data) -> [NSPasteboardItem] {
+        guard let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let array = raw as? [[String: Data]] else { return [] }
+        return array.map { dict in
+            let item = NSPasteboardItem()
+            for (typeRaw, payload) in dict {
+                item.setData(payload, forType: NSPasteboard.PasteboardType(typeRaw))
+            }
+            return item
+        }
+    }
+
+    private static func copyRawItems(_ items: [NSPasteboardItem]) -> [[String: Data]] {
+        items.compactMap { item -> [String: Data]? in
+            var dict: [String: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type.rawValue] = data
+                }
+            }
+            return dict.isEmpty ? nil : dict
+        }
+    }
+
+    private static func pngData(from raw: Data) -> Data? {
+        if let src = CGImageSourceCreateWithData(raw as CFData, nil),
+           let uti = CGImageSourceGetType(src) as String?,
+           UTType(uti)?.conforms(to: .png) == true {
+            return raw
+        }
+        guard let rep = NSBitmapImageRep(data: raw) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    private static func downscaleIfNeeded(_ png: Data, maxBytes: Int = 256 * 1024) -> Data {
+        guard png.count > maxBytes else { return png }
+        return ThumbnailGenerator.makeThumbnail(from: png) ?? png
+    }
+
+    static func imageDimensions(from data: Data) -> (width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return (w, h)
+    }
+
+    private static func detectURL(in text: String) -> URL? {
         let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         guard let match = detector?.firstMatch(in: text, options: [], range: range),
@@ -211,7 +284,7 @@ final class PasteboardReader: PasteboardReading {
         return match.url
     }
 
-    private func hexString(from color: NSColor) -> String {
+    private static func hexString(from color: NSColor) -> String {
         let r = Int((color.redComponent * 255).rounded())
         let g = Int((color.greenComponent * 255).rounded())
         let b = Int((color.blueComponent * 255).rounded())

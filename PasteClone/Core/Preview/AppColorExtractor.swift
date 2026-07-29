@@ -15,6 +15,7 @@ final class AppColorExtractor {
     }
 
     private var cache: [String: Entry] = [:]
+    private var inflight: Set<String> = []
     private let fallbackColor = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.18, alpha: 1)
     private lazy var fallbackEntry = Entry(color: fallbackColor, onColor: Self.onColor(for: fallbackColor), icon: nil)
     private let persistenceKey = "appColorCache.v1"
@@ -41,8 +42,6 @@ final class AppColorExtractor {
     }
 
     // 已知 App 主色：从 Paste 6.5.2 实际数据库 ZAPPLICATIONENTITY.ZRAWCOLOR 解码出来的真实值。
-    // 这些值是 Paste 自己算出来的，保留作为"事实校准"——这样我们的算法选错时也能给出和原版一致的色。
-    // 解码格式：ARGB packed UInt32 → #RRGGBB
     private let verifiedPalette: [String: NSColor] = [
         "com.apple.Preview":          NSColor(srgbHex: 0x2B8DF3),
         "com.tencent.qq":             NSColor(srgbHex: 0xF92407),
@@ -71,37 +70,52 @@ final class AppColorExtractor {
         entry(forBundleID: bundleID).icon
     }
 
-    /// HUD 卡片头部文字颜色（缓存好,避免 body 内重算亮度）
     func onColor(forBundleID bundleID: String?) -> NSColor {
         entry(forBundleID: bundleID).onColor
     }
 
-    /// 主入口:一次性把 color + onColor + icon 全部填好并落 cache。
+    /// 主入口：有缓存立刻返回；缺 icon / 未知 app 时异步补齐，不堵 HUD 首帧。
     func entry(forBundleID bundleID: String?) -> Entry {
         guard let bundleID, !bundleID.isEmpty else { return fallbackEntry }
-        if let cached = cache[bundleID], cached.icon != nil { return cached }
-        // 之前 init 只恢复了 color,这里如果 icon 还没填充就走完整流程一次
+        if let cached = cache[bundleID], cached.icon != nil {
+            return cached
+        }
+        if let cached = cache[bundleID] {
+            scheduleEnrichment(bundleID: bundleID, knownColor: cached.color)
+            return cached
+        }
         if let verified = verifiedPalette[bundleID] {
-            let icon = lookupIcon(for: bundleID)
-            let entry = Entry(color: verified, onColor: Self.onColor(for: verified), icon: icon)
+            let entry = Entry(color: verified, onColor: Self.onColor(for: verified), icon: nil)
             cache[bundleID] = entry
             persist(bundleID, color: verified)
+            scheduleEnrichment(bundleID: bundleID, knownColor: verified)
             return entry
         }
-        let icon = lookupIcon(for: bundleID)
-        let color: NSColor
-        if let cached = cache[bundleID] {
-            color = cached.color
-        } else {
-            color = icon.flatMap(Self.dominantColor(of:)) ?? fallbackColor
-        }
-        let entry = Entry(color: color, onColor: Self.onColor(for: color), icon: icon)
-        cache[bundleID] = entry
-        persist(bundleID, color: color)
-        return entry
+        // 未知 app：先给 fallback，后台算 dominantColor + icon
+        scheduleEnrichment(bundleID: bundleID, knownColor: nil)
+        return fallbackEntry
     }
 
-    /// 仅做"按 bundleID 找 NSImage"的工作,不算色。
+    private func scheduleEnrichment(bundleID: String, knownColor: NSColor?) {
+        guard !inflight.contains(bundleID) else { return }
+        if let cached = cache[bundleID], cached.icon != nil { return }
+        inflight.insert(bundleID)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 让出当前 HUD 布局帧，再算色/取 icon
+            await Task.yield()
+            let icon = self.lookupIcon(for: bundleID)
+            let color = knownColor
+                ?? icon.flatMap(Self.dominantColor(of:))
+                ?? self.fallbackColor
+            let entry = Entry(color: color, onColor: Self.onColor(for: color), icon: icon)
+            self.cache[bundleID] = entry
+            self.persist(bundleID, color: color)
+            self.inflight.remove(bundleID)
+        }
+    }
+
     private func lookupIcon(for bundleID: String) -> NSImage? {
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             return NSWorkspace.shared.icon(forFile: url.path)
@@ -109,7 +123,6 @@ final class AppColorExtractor {
         return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.icon
     }
 
-    /// 根据底色算"上面应该用黑字还是白字"。用 sRGB 加权亮度。
     private static func onColor(for background: NSColor) -> NSColor {
         let ns = background.usingColorSpace(.sRGB) ?? .white
         let lum = 0.299 * ns.redComponent + 0.587 * ns.greenComponent + 0.114 * ns.blueComponent
@@ -152,7 +165,6 @@ final class AppColorExtractor {
                 let minC = min(r, g, b)
                 let sat = maxC == 0 ? 0 : (maxC - minC) / maxC
                 let bri = maxC
-                // 跳过近黑/近白/低饱和度（过滤背景）
                 if bri < 0.18 || bri > 0.96 { continue }
                 if sat < 0.18 { continue }
                 let rb = UInt32(r * 7)
@@ -171,7 +183,6 @@ final class AppColorExtractor {
         var r = best.value.r / n
         var g = best.value.g / n
         var b = best.value.b / n
-        // 提升一点饱和度让色块更鲜明
         let h2 = NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
         var hue: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0, _a: CGFloat = 0
         h2.getHue(&hue, saturation: &sat, brightness: &bri, alpha: &_a)

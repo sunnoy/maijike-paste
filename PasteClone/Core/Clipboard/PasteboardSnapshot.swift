@@ -12,6 +12,8 @@ struct PasteboardSnapshot: Sendable {
     let imageData: Data?
     let imageFullData: Data?
     let imageText: String?
+    let imagePixelWidth: Int
+    let imagePixelHeight: Int
     let fileURLs: [URL]
     let webURL: URL?
     let colorHex: String?
@@ -28,7 +30,12 @@ struct PasteboardSnapshot: Sendable {
         }
         if let webURL { return webURL.absoluteString }
         if let colorHex { return colorHex }
-        if imageData != nil || imageFullData != nil { return "Image" }
+        if imageData != nil || imageFullData != nil {
+            if imagePixelWidth > 0, imagePixelHeight > 0 {
+                return "\(imagePixelWidth) × \(imagePixelHeight)"
+            }
+            return "Image"
+        }
         return "(empty)"
     }
 }

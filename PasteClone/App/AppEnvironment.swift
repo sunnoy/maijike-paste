@@ -37,13 +37,13 @@ final class AppEnvironment {
         let watcher = ClipboardWatcher(context: context, excludes: excludes, privacy: privacy)
         self.watcher = watcher
 
-        let paster = Paster(watcher: watcher)
-        self.paster = paster
-
         let stack = PasteStack()
         self.stack = stack
         let interceptor = CommandVInterceptor()
         self.stackInterceptor = interceptor
+
+        let paster = Paster(watcher: watcher, interceptor: interceptor)
+        self.paster = paster
 
         let storeChange = StoreChangePublisher()
         self.storeChange = storeChange
@@ -53,6 +53,15 @@ final class AppEnvironment {
 
         let hud = HUDWindowController(viewModel: viewModel, paster: paster)
         self.hud = hud
+
+        paster.onDidPaste = { [weak viewModel] id in
+            guard let viewModel else { return }
+            if let item = viewModel.items.first(where: { $0.id == id }) {
+                item.lastUsedAt = .now
+                try? item.modelContext?.save()
+                viewModel.reload()
+            }
+        }
 
         let sync = SyncCoordinator()
         self.sync = sync
@@ -105,6 +114,7 @@ final class AppEnvironment {
 
     func bootstrap() {
         _ = AppSettings.shared  // Boot the observer.
+        LoginItem.syncWithUserDefaults()
         watcher.start()
         hotkeys.register()
         // 不主动 prompt 系统对话框 —— 已授权用户每次启动都被打扰；
@@ -122,6 +132,14 @@ final class AppEnvironment {
             Task { @MainActor in hud?.show() }
         }
         DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.research.pasteclone.pasteSelection"),
+            object: nil,
+            queue: .main
+        ) { [weak hud] _ in
+            NSLog("[PasteClone] pasteSelection notification received")
+            Task { @MainActor in await hud?.pasteSelection() }
+        }
+        DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.research.pasteclone.openPrefs"),
             object: nil,
             queue: .main
@@ -136,7 +154,7 @@ final class AppEnvironment {
                 NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             }
         }
-        NSLog("[PasteClone] bootstrap done, ready")
+        NSLog("[PasteClone] bootstrap done, ready; loginItem=\(String(describing: LoginItem.status))")
 
         // 启动后 3s 起步,把没有缩略图的存量 item 后台补全 —— HUD 卡片墙从此都走 thumbnail 渲染。
         ThumbnailBackfill.scheduleIfNeeded(context: context)

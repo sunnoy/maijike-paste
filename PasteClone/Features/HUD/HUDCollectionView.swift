@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 /// SwiftUI 入口:在 HUDRootView 里把它放在原 cardScroll 的位置。
@@ -6,14 +7,25 @@ import SwiftUI
 struct HUDCollectionRepresentable: NSViewControllerRepresentable {
     @Bindable var viewModel: HUDViewModel
     let onCommit: () -> Void
+    let onPasteItem: (ClipboardItem) -> Void
     let onItemAction: (ItemAction, ClipboardItem) -> Void
 
     func makeNSViewController(context: Context) -> HUDCollectionController {
-        HUDCollectionController(viewModel: viewModel, onCommit: onCommit, onItemAction: onItemAction)
+        HUDCollectionController(
+            viewModel: viewModel,
+            onCommit: onCommit,
+            onPasteItem: onPasteItem,
+            onItemAction: onItemAction
+        )
     }
 
     func updateNSViewController(_ controller: HUDCollectionController, context: Context) {
-        controller.update(viewModel: viewModel, onCommit: onCommit, onItemAction: onItemAction)
+        controller.update(
+            viewModel: viewModel,
+            onCommit: onCommit,
+            onPasteItem: onPasteItem,
+            onItemAction: onItemAction
+        )
     }
 }
 
@@ -25,6 +37,7 @@ struct HUDCollectionRepresentable: NSViewControllerRepresentable {
 final class HUDCollectionController: NSViewController, NSCollectionViewDelegate, NSCollectionViewDelegateFlowLayout {
     private var viewModel: HUDViewModel
     private var onCommit: () -> Void
+    private var onPasteItem: (ClipboardItem) -> Void
     private var onItemAction: (ItemAction, ClipboardItem) -> Void
 
     private let scrollView = NSScrollView()
@@ -38,14 +51,20 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
     private var lastAppliedIDs: [UUID] = []
     private var lastSelectedIndex: Int = -1
     private var lastMultiSelection: Set<UUID> = []
+    /// 双击状态放 controller，避免 cell 复用 / prepareForReuse 清掉第一次点击。
+    private var pendingClickItemID: UUID?
+    private var pendingClickUptime: TimeInterval = 0
+    private var pendingClickResetTask: Task<Void, Never>?
 
     enum Section { case main }
 
     init(viewModel: HUDViewModel,
          onCommit: @escaping () -> Void,
+         onPasteItem: @escaping (ClipboardItem) -> Void,
          onItemAction: @escaping (ItemAction, ClipboardItem) -> Void) {
         self.viewModel = viewModel
         self.onCommit = onCommit
+        self.onPasteItem = onPasteItem
         self.onItemAction = onItemAction
         super.init(nibName: nil, bundle: nil)
     }
@@ -69,8 +88,9 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         ])
 
         configureDataSource()
+        // 不在 loadView 里 applySnapshot —— 此时 SwiftUI 还没给出真实高度，
+        // 硬灌 500 条会用非法 itemSize 布局，之后 cell 点不中。
         startObservation()
-        applySnapshot(animated: false)
     }
 
     private func setupCollectionView() {
@@ -78,12 +98,11 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         layout.scrollDirection = .horizontal
         layout.minimumLineSpacing = 24
         layout.minimumInteritemSpacing = 24
-        layout.sectionInset = NSEdgeInsets(top: 2, left: 12, bottom: 20, right: 12)
-        // 占位尺寸 —— 真实尺寸由 NSCollectionViewDelegateFlowLayout.itemSize(at:) 动态返回,
-        // 跟着 ScrollView 高度变,卡片宽度按 195/200 比例缩放。
-        layout.itemSize = NSSize(width: 200, height: 220)
+        layout.sectionInset = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        layout.itemSize = NSSize(width: 120, height: 100)
         collectionView.collectionViewLayout = layout
-        collectionView.isSelectable = true
+        // 选中态我们自己画，关掉系统选择，避免抢第一次点击导致双击失效
+        collectionView.isSelectable = false
         collectionView.allowsMultipleSelection = false
         collectionView.allowsEmptySelection = true
         collectionView.backgroundColors = [.clear]
@@ -99,25 +118,42 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
     }
 
     private func currentItemSize() -> NSSize {
-        // ScrollView 内 documentVisibleRect 才是真实可用高度。
-        // FlowLayout 要求 item.height < scrollView.height - inset.top - inset.bottom(严格小于),
-        // 这里减 30(inset 22 + 8pt buffer),避免触发 "item height must be less than ..." 警告 ——
-        // FlowLayout 内部 rounding 可能让 inset+1 都不够 buffer,保守一点。
-        let h = max(120, min(520, scrollView.contentView.bounds.height - 30))
+        let flow = collectionView.collectionViewLayout as? NSCollectionViewFlowLayout
+        let insetTop = flow?.sectionInset.top ?? 0
+        let insetBottom = flow?.sectionInset.bottom ?? 0
+        // 取 view / collectionView / clipView 中的最小值，避免偏高估
+        var hostH = view.bounds.height
+        if collectionView.bounds.height > 1 {
+            hostH = min(hostH, collectionView.bounds.height)
+        }
+        if scrollView.contentView.bounds.height > 1 {
+            hostH = min(hostH, scrollView.contentView.bounds.height)
+        }
+        // 额外留足余量：即便 insets=0，系统仍可能计入 contentInsets / safeArea
+        let maxAllowed = floor(hostH * 0.88)
+        let h: CGFloat
+        if maxAllowed >= 80 {
+            h = min(480, maxAllowed)
+        } else if maxAllowed >= 20 {
+            h = maxAllowed
+        } else {
+            h = 16
+        }
         let compact = UserDefaults.standard.bool(forKey: "compactMode")
         let aspect: CGFloat = compact ? (140.0 / 130.0) : (200.0 / 195.0)
-        return NSSize(width: h * aspect, height: h)
+        return NSSize(width: max(40, h * aspect), height: max(16, h))
     }
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        // ScrollView 高度变了(HUD resize) → 通知 layout 重算 itemSize
-        if let flow = collectionView.collectionViewLayout as? NSCollectionViewFlowLayout {
-            let newSize = currentItemSize()
-            if flow.itemSize != newSize {
-                flow.itemSize = newSize
-                flow.invalidateLayout()
-            }
+        guard let flow = collectionView.collectionViewLayout as? NSCollectionViewFlowLayout else { return }
+        guard view.bounds.height >= 80 else { return }
+        let newSize = currentItemSize()
+        if abs(flow.itemSize.height - newSize.height) > 0.5
+            || abs(flow.itemSize.width - newSize.width) > 0.5 {
+            NSLog("[PasteClone] itemSize → \(newSize) viewH=\(view.bounds.height) cvH=\(collectionView.bounds.height) clipH=\(scrollView.contentView.bounds.height)")
+            flow.itemSize = newSize
+            flow.invalidateLayout()
         }
     }
 
@@ -125,6 +161,8 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         scrollView.hasHorizontalScroller = false
         scrollView.hasVerticalScroller = false
         scrollView.drawsBackground = false
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets()
         scrollView.documentView = collectionView
         scrollView.contentView.postsBoundsChangedNotifications = true
     }
@@ -155,9 +193,9 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
                     cardSize: self.currentItemSize(),
                     pinboards: self.viewModel.pinboards,
                     onCommit: self.onCommit,
-                    onTap: { [weak self] in
-                        guard let self, let i = self.viewModel.indexOfItem(id: id) else { return }
-                        self.viewModel.jumpToIndex(i)
+                    onPasteItem: self.onPasteItem,
+                    onCardClick: { [weak self] clicked in
+                        self?.handleCardClick(clicked)
                     },
                     onContextAction: { [weak self] action in self?.onItemAction(action, clip) }
                 )
@@ -166,40 +204,142 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         }
     }
 
+    /// 单击选中；间隔内再次点击同一条目则粘贴。
+    private func handleCardClick(_ item: ClipboardItem) {
+        if let i = viewModel.indexOfItem(id: item.id) {
+            viewModel.jumpToIndex(i)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let interval = NSEvent.doubleClickInterval
+        NSLog("[PasteClone] card click id=\(item.id) pending=\(String(describing: pendingClickItemID)) dt=\(now - pendingClickUptime)")
+        if pendingClickItemID == item.id, now - pendingClickUptime <= interval {
+            pendingClickItemID = nil
+            pendingClickUptime = 0
+            pendingClickResetTask?.cancel()
+            NSLog("[PasteClone] double-click paste item=\(item.id)")
+            onPasteItem(item)
+            return
+        }
+        pendingClickItemID = item.id
+        pendingClickUptime = now
+        pendingClickResetTask?.cancel()
+        pendingClickResetTask = Task { @MainActor [weak self] in
+            let ns = UInt64(max(0.2, NSEvent.doubleClickInterval) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard let self, !Task.isCancelled else { return }
+            if self.pendingClickItemID == item.id {
+                self.pendingClickItemID = nil
+                self.pendingClickUptime = 0
+            }
+        }
+    }
+
+    private func installLocalClickMonitor() {
+        removeLocalClickMonitor()
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self else { return event }
+            if self.handleLocalMouseDown(event) {
+                // 已按卡片处理；吞掉，避免再传到 SwiftUI/CollectionView 造成二次触发
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeLocalClickMonitor() {
+        if let localClickMonitor {
+            NSEvent.removeMonitor(localClickMonitor)
+            self.localClickMonitor = nil
+        }
+    }
+
+    /// 用 layout frame 命中卡片。不依赖 cell.hitTest（SwiftUI hosting 下经常点不中）。
+    @discardableResult
+    private func handleLocalMouseDown(_ event: NSEvent) -> Bool {
+        guard view.window?.isVisible == true else { return false }
+        let locInCollection = collectionView.convert(event.locationInWindow, from: nil)
+        // 优先系统 API
+        if let path = collectionView.indexPathForItem(at: locInCollection),
+           viewModel.items.indices.contains(path.item) {
+            let item = viewModel.items[path.item]
+            NSLog("[PasteClone] localMonitor hit indexPath=\(path.item)")
+            handleCardClick(item)
+            return true
+        }
+        // fallback：扫可见 cell 的 frame
+        for path in collectionView.indexPathsForVisibleItems() {
+            guard let attrs = collectionView.layoutAttributesForItem(at: path) else { continue }
+            if attrs.frame.contains(locInCollection),
+               viewModel.items.indices.contains(path.item) {
+                let item = viewModel.items[path.item]
+                NSLog("[PasteClone] localMonitor hit frame index=\(path.item)")
+                handleCardClick(item)
+                return true
+            }
+        }
+        NSLog("[PasteClone] localMonitor miss loc=\(locInCollection) visible=\(collectionView.indexPathsForVisibleItems().count)")
+        return false
+    }
+
     // MARK: - Observation
     //
-    // @Observable 没有暴露 publisher;最简单也最稳的办法是在 view did appear 后用 DisplayLink 级别
-    // 节流轮询 —— HUD 一旦显示就 60Hz 检查一次"上次 apply 的 ID 序列 vs 当前 items.id 序列",
-    // 不一样才 apply。代价极低(N 个 UUID 比较),但完全避免错过 model 更新。
+    // 用 Observation 的 withObservationTracking 替代 30Hz Timer：
+    // model 没变时零开销；变了才 tick。HUD 隐藏时不再续订。
 
-    private var pollTimer: Timer?
-    private var windowObservers: [NSObjectProtocol] = []
-    /// 滚动期间暂停 tick —— 监听 NSScrollView 的 live scroll 通知。
+    private var windowObservers: [any NSObjectProtocol] = []
+    /// 滚动期间暂停观察回调合并 —— 监听 NSScrollView 的 live scroll 通知。
     private var isLiveScrolling = false
+    private var observationActive = false
+    /// 用 local monitor 按布局坐标命中卡片，绕开 NSCollectionView/SwiftUI hitTest 失效。
+    private var localClickMonitor: Any?
 
     private func startObservation() {
-        pollTimer?.invalidate()
-        // 30fps 节流就够 —— 用户感知"数据延迟"≤33ms 是无感的;而且 tick 里 SwiftData 字段访问
-        // 会建立 @Observable 追踪图,频率越低越好。
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            self?.tick()
+        guard !observationActive else { return }
+        observationActive = true
+        scheduleObservation()
+    }
+
+    private func stopObservation() {
+        observationActive = false
+    }
+
+    private func scheduleObservation() {
+        guard observationActive else { return }
+        withObservationTracking {
+            _ = viewModel.items.count
+            _ = viewModel.items.first?.id
+            _ = viewModel.items.last?.id
+            _ = viewModel.selectedIndex
+            _ = viewModel.multiSelection
+            _ = viewModel.canLoadMore
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.observationActive else { return }
+                self.tick()
+                self.scheduleObservation()
+            }
         }
-        if let t = pollTimer { RunLoop.main.add(t, forMode: .common) }
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        pollTimer?.invalidate()
-        pollTimer = nil
+        stopObservation()
+        removeLocalClickMonitor()
     }
 
     override func viewDidAppear() {
         super.viewDidAppear()
         startObservation()
-        // HUD 可能是常驻 panel 复用 —— viewDidAppear 第一次走完后不会再走。
-        // 注册 window 通知,每次 HUD 从隐藏变可见时强制 reapply。
         attachWindowObserversIfNeeded()
         attachScrollObservers()
+        installLocalClickMonitor()
+        // 首次出现时再灌数据 + 按真实高度布局
+        view.layoutSubtreeIfNeeded()
+        if let flow = collectionView.collectionViewLayout as? NSCollectionViewFlowLayout {
+            flow.itemSize = currentItemSize()
+            flow.invalidateLayout()
+        }
+        applySnapshot(animated: false)
     }
 
     /// 监听 panel 的 key/visible 状态变化,只要每次 HUD 弹起就强制重做 snapshot + restart poll。
@@ -216,8 +356,7 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         windowObservers = [becomeKey]
     }
 
-    /// 滚动期间不做 diff polling —— 滑动时 viewModel.items 不会变,polling 是纯浪费。
-    /// 滚停后立即跑一次 tick 把可能错过的更新补上。
+    /// 滚动期间不做 diff —— 滑动时 viewModel.items 不会变；滚停后补一次 tick。
     private func attachScrollObservers() {
         let nc = NotificationCenter.default
         nc.addObserver(
@@ -232,20 +371,50 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
             name: NSScrollView.didEndLiveScrollNotification,
             object: scrollView
         )
+        // 惯性滚动 / 触控板：bounds 变化时检查是否需要 loadMore
+        nc.addObserver(
+            self,
+            selector: #selector(scrollBoundsChanged),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
     }
 
     @objc private func scrollWillStartLive() { isLiveScrolling = true }
     @objc private func scrollDidEndLive() {
         isLiveScrolling = false
         tick()
+        maybeLoadMoreFromScroll()
+    }
+
+    @objc private func scrollBoundsChanged() {
+        maybeLoadMoreFromScroll()
+    }
+
+    private func maybeLoadMoreFromScroll() {
+        let visible = scrollView.contentView.bounds
+        let contentWidth = collectionView.bounds.width
+        guard contentWidth > visible.width else { return }
+        // 距右缘不足 2 屏宽时预取
+        if visible.maxX >= contentWidth - visible.width * 2 {
+            let lastVisible = collectionView.indexPathsForVisibleItems().map(\.item).max() ?? 0
+            viewModel.loadMoreIfNeeded(currentIndex: lastVisible)
+        }
     }
 
     private func onWindowDidBecomeKey() {
-        // 强制重启 polling(防御 timer 在某次 dismiss 后没被重启)+ 强制 reapply snapshot,
-        // 即使 ID 序列没变也要应用一次 —— 因为 NSCollectionView 在 panel 隐藏期间可能 invalidate 了。
-        if pollTimer == nil { startObservation() }
-        lastAppliedIDs = []  // 触发下次 tick 必 apply
-        lastItemFingerprint = (-1, nil, nil)  // 同样让指纹失效
+        startObservation()
+        installLocalClickMonitor()
+        lastAppliedIDs = []
+        lastItemFingerprint = (-1, nil, nil)
+        // 弹出后强制按真实高度重算 itemSize，避免沿用启动时非法尺寸
+        view.needsLayout = true
+        view.layoutSubtreeIfNeeded()
+        if let flow = collectionView.collectionViewLayout as? NSCollectionViewFlowLayout {
+            let size = currentItemSize()
+            flow.itemSize = size
+            flow.invalidateLayout()
+        }
         applySnapshot(animated: false)
     }
 
@@ -361,13 +530,15 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
     // 让外层 SwiftUI 通过 updateNSViewController 同步过来的引用更新
     func update(viewModel: HUDViewModel,
                 onCommit: @escaping () -> Void,
+                onPasteItem: @escaping (ClipboardItem) -> Void,
                 onItemAction: @escaping (ItemAction, ClipboardItem) -> Void) {
         self.viewModel = viewModel
         self.onCommit = onCommit
+        self.onPasteItem = onPasteItem
         self.onItemAction = onItemAction
-        // SwiftUI 任何上层 state 变化都会触发这里 —— 用这个时机确保 polling 在跑、
+        // SwiftUI 任何上层 state 变化都会触发这里 —— 用这个时机确保 observation 在跑、
         // 且 cell 显示是和最新 viewModel.items 一致的(用便宜指纹比对,避免每次 alloc 一个 [UUID])。
-        if pollTimer == nil { startObservation() }
+        if !observationActive { startObservation() }
         attachWindowObserversIfNeeded()
         let items = viewModel.items
         let fp: (Int, UUID?, UUID?) = (items.count, items.first?.id, items.last?.id)
@@ -396,9 +567,13 @@ final class HUDCardCell: NSCollectionViewItem {
     }()
 
     private var onCommit: () -> Void = {}
-    private var onTap: () -> Void = {}
+    private var onPasteItem: (ClipboardItem) -> Void = { _ in }
+    private var onCardClick: (ClipboardItem) -> Void = { _ in }
     private var onContextAction: (ItemAction) -> Void = { _ in }
     private var configuredItem: ClipboardItem?
+    private var configuredID: UUID?
+    private var configuredIndex: Int = -1
+    private var configuredSize: CGSize = .zero
     private var pinboardsForMenu: [Pinboard] = []
 
     override func loadView() {
@@ -418,13 +593,9 @@ final class HUDCardCell: NSCollectionViewItem {
     }
 
     /// 容器 view 转发 mouseDown / menu 回 cell。
+    /// 主点击路径已改走 collection controller 的 local monitor；这里只作兜底，避免双通道各计一次。
     fileprivate func handleMouseDown(_ event: NSEvent) {
-        if event.clickCount >= 2 {
-            onTap()
-            onCommit()
-        } else {
-            onTap()
-        }
+        // no-op：由 HUDCollectionController.localClickMonitor 统一处理单击/双击
     }
 
     fileprivate func buildContextMenu() -> NSMenu? {
@@ -501,31 +672,44 @@ final class HUDCardCell: NSCollectionViewItem {
                    cardSize: CGSize,
                    pinboards: [Pinboard],
                    onCommit: @escaping () -> Void,
-                   onTap: @escaping () -> Void,
+                   onPasteItem: @escaping (ClipboardItem) -> Void,
+                   onCardClick: @escaping (ClipboardItem) -> Void,
                    onContextAction: @escaping (ItemAction) -> Void) {
         self.configuredItem = item
         self.pinboardsForMenu = pinboards
         self.onCommit = onCommit
-        self.onTap = onTap
+        self.onPasteItem = onPasteItem
+        self.onCardClick = onCardClick
         self.onContextAction = onContextAction
 
-        let card = HUDCardView(item: item, index: index, cardSize: cardSize)
-        if let hosting {
-            hosting.rootView = card
-        } else {
-            let h = NSHostingView(rootView: card)
-            h.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(h)
-            NSLayoutConstraint.activate([
-                h.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                h.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                h.topAnchor.constraint(equalTo: view.topAnchor),
-                h.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            ])
-            view.addSubview(multiSelectIndicator)
-            // 选中圈 CALayer 已经在 view.layer 的 sublayers 里 —— 用 zPosition 确保它压在 hosting view 上方
-            selectionLayer.zPosition = 1000
-            hosting = h
+        // 同 id + 同 index + 同尺寸：只更新选中圈，不重建 SwiftUI 子树（滚动复用热路径）。
+        let needsContentRebuild =
+            configuredID != item.id
+            || configuredIndex != index
+            || configuredSize != cardSize
+            || hosting == nil
+
+        if needsContentRebuild {
+            let card = HUDCardView(item: item, index: index, cardSize: cardSize)
+            if let hosting {
+                hosting.rootView = card
+            } else {
+                let h = NSHostingView(rootView: card)
+                h.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(h)
+                NSLayoutConstraint.activate([
+                    h.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                    h.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                    h.topAnchor.constraint(equalTo: view.topAnchor),
+                    h.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                ])
+                view.addSubview(multiSelectIndicator)
+                selectionLayer.zPosition = 1000
+                hosting = h
+            }
+            configuredID = item.id
+            configuredIndex = index
+            configuredSize = cardSize
         }
         setSelected(isSelected)
         setMultiSelected(isMultiSelected)
@@ -546,6 +730,9 @@ final class HUDCardCell: NSCollectionViewItem {
     override func prepareForReuse() {
         super.prepareForReuse()
         configuredItem = nil
+        configuredID = nil
+        configuredIndex = -1
+        configuredSize = .zero
         multiSelectIndicator.isHidden = true
         selectionLayer.lineWidth = 0
     }

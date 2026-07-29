@@ -44,11 +44,36 @@ private struct GeneralPane: View {
     @AppStorage("showMenuBarIcon") private var showMenuBar: Bool = true
     @AppStorage("soundEffects") private var soundEffects: Bool = false
     @AppStorage("compactMode") private var compactMode: Bool = false
+    @State private var loginItemStatus: LoginItem.Status = LoginItem.status
+    @State private var loginItemError: String?
 
     var body: some View {
         Form {
             Section {
                 Toggle("Open at login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, newValue in
+                        applyLaunchAtLogin(newValue)
+                    }
+
+                if let message = loginItemError ?? loginItemStatus.userMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if loginItemStatus == .requiresApproval {
+                                Button("Open Login Items Settings") {
+                                    LoginItem.openLoginItemsSettings()
+                                }
+                                .buttonStyle(.link)
+                            }
+                        }
+                    }
+                }
+
                 Toggle("Run in background", isOn: $runInBackground)
                 Toggle("Show in Menu Bar", isOn: $showMenuBar)
                 Toggle("Sound effects", isOn: $soundEffects)
@@ -57,6 +82,23 @@ private struct GeneralPane: View {
         }
         .formStyle(.grouped)
         .padding()
+        .onAppear { refreshLoginItemStatus() }
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try LoginItem.setEnabled(enabled)
+            loginItemError = nil
+        } catch {
+            loginItemError = error.localizedDescription
+            // 注册失败时回滚开关，避免“看起来开了其实没开”
+            launchAtLogin = LoginItem.isEnabled
+        }
+        refreshLoginItemStatus()
+    }
+
+    private func refreshLoginItemStatus() {
+        loginItemStatus = LoginItem.status
     }
 }
 
@@ -462,6 +504,13 @@ private struct SiriShortcutsPane: View {
 // MARK: - About
 
 private struct AboutPane: View {
+    private var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let build = info?["CFBundleVersion"] as? String ?? "—"
+        return "Version \(version) (\(build))"
+    }
+
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: "doc.on.clipboard.fill")
@@ -471,7 +520,7 @@ private struct AboutPane: View {
                 .font(.title2.weight(.semibold))
             Text("Research-only Paste.app reimplementation")
                 .foregroundStyle(.secondary)
-            Text("Version 0.1.0")
+            Text(versionText)
                 .font(.caption)
             Spacer()
         }

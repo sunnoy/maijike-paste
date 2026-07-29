@@ -19,6 +19,9 @@ final class ClipboardItem {
     /// 图像缩略图(HEIC, 最大边 ~512pt × backingScale)。HUD 卡片渲染只走这条路径,
     /// 不再用 imageData/imageFullData 在主线程反复解码全分辨率图。
     @Attribute(.externalStorage) var thumbnailData: Data?
+    /// 原图像素宽高（捕获时写入）；HUD meta 直接读，避免每次开 CGImageSource。
+    var imagePixelWidth: Int = 0
+    var imagePixelHeight: Int = 0
     var imageText: String?
     @Attribute(.externalStorage) var rawPasteboardItems: Data?
     var fileBookmarks: [Data] = []
@@ -44,6 +47,8 @@ final class ClipboardItem {
         imageData: Data? = nil,
         imageFullData: Data? = nil,
         thumbnailData: Data? = nil,
+        imagePixelWidth: Int = 0,
+        imagePixelHeight: Int = 0,
         imageText: String? = nil,
         rawPasteboardItems: Data? = nil,
         fileBookmarks: [Data] = [],
@@ -68,6 +73,8 @@ final class ClipboardItem {
         self.imageData = imageData
         self.imageFullData = imageFullData
         self.thumbnailData = thumbnailData
+        self.imagePixelWidth = imagePixelWidth
+        self.imagePixelHeight = imagePixelHeight
         self.imageText = imageText
         self.rawPasteboardItems = rawPasteboardItems
         self.fileBookmarks = fileBookmarks

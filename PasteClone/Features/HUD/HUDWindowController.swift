@@ -9,8 +9,12 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     /// HUD 显示前的前台 App —— dismiss + 粘贴前会先把焦点交还给它，
     /// 这样目标 app 的文本输入光标会恢复到原位，⌘V 才能写到那里
     private var previousFrontmostApp: NSRunningApplication?
+    /// 持续跟踪「最近一个非 PasteClone 的前台 app」，避免菜单栏/open -a 把 target 冲掉
+    private var lastExternalFrontmostApp: NSRunningApplication?
+    private var workspaceObserver: Any?
     private var keyMonitor: Any?
     private var globalClickMonitor: Any?
+    private weak var visualEffectView: NSVisualEffectView?
     /// 标记一次 dismiss 正在进行 —— show() 时如果置位,要主动 cancel 掉旧动画 + 阻止
     /// 旧 dismiss 的 completion 把新 show 的窗口 orderOut 掉。
     /// nonce 每次 dismiss 自增,completion 里检查 nonce 一致才执行真正的 orderOut。
@@ -27,16 +31,32 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: panel)
         panel.delegate = self
         embedSwiftUI(into: panel)
+        installFrontmostTracker()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// toggle 的"过冷"时间戳。连按 ⇧⌘V 时,小于这个间隔的二次按键会被忽略 ——
-    /// 避免出现"连按导致 HUD 在弹出/收起间来回跳"的反人类体验。
-    /// CASpringAnimation 在中途被打断接续时观感上可以接受,但 model 状态(visible/不可见)
-    /// 反复切换会让用户分不清到底想要什么状态。
+    private func installFrontmostTracker() {
+        lastExternalFrontmostApp = Self.frontmostExternalApp()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                if app.bundleIdentifier != Bundle.main.bundleIdentifier {
+                    self.lastExternalFrontmostApp = app
+                }
+            }
+        }
+    }
+
+    /// toggle 的"过冷"时间戳。连按快捷键时,小于这个间隔的二次按键会被忽略 ——
+    /// 避免 HUD 在弹出/收起间来回跳。值压到 ~120ms：防抖够用，又不拖慢体感。
     private var lastToggleAt: CFAbsoluteTime = 0
-    private static let toggleDebounceInterval: CFAbsoluteTime = 0.35
+    private static let toggleDebounceInterval: CFAbsoluteTime = 0.12
 
     func toggle() {
         let now = CFAbsoluteTimeGetCurrent()
@@ -64,45 +84,42 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         // dismissNonce 自增后,上一轮 dismiss 的 completion 拿到的是旧值 → 自动跳过。
         dismissNonce += 1
         isDismissing = false  // show 重置守卫,不论上一轮 completion 是否跑过
-        viewModel.reloadPinboards()
-        viewModel.reload()
-        viewModel.clearMultiSelection()
-        viewModel.clearSearch()
-        viewModel.isSearching = false
-        viewModel.isPreviewing = false
-        viewModel.selectedIndex = 0
-        viewModel.selectionAnchorIndex = 0
 
-        // ⚠️ 重点改动:
-        // 之前是用 NSAnimationContext 同时 animate window.frame + alphaValue —— frame 变化会让
-        // NSHostingView/SwiftUI 在 0.32s 内每一帧重 layout(GeometryReader.size 也跟着变),整棵 HUD
-        // 在弹起期间反复 layout 是肉眼可感的卡顿源。
-        //
-        // 改成:window.frame 一次到位,然后只动 contentView.layer 的 transform(translation.y)
-        // + opacity。Core Animation 把这两条单独走合成器,主线程 0 参与,SwiftUI 不会被打扰。
-        // spring 用 CASpringAnimation —— 物理 spring 在快速连按时能正确接续速度,不会硬切。
+        // 先清 UI 态、立刻出窗（用内存里上一轮的 items），再异步 reload。
+        // 以前先 reload(最多 500 条) 再 orderFront —— 快捷键按下到首帧可见会被 DB 卡住。
+        let needsSyncReload = viewModel.prepareForShow()
+        if needsSyncReload {
+            viewModel.reloadPinboards()
+            viewModel.reload()
+        }
+
+        // window.frame 一次到位,只动 contentView.layer 的 transform + opacity。
+        // Core Animation 走合成器,主线程不参与每帧 layout。
         let finalFrame = Self.defaultFrame()
         window.setFrame(finalFrame, display: false, animate: false)
         // 记录唤起前的前台 app，dismiss 时还原焦点（实现"粘贴回原 app"）
-        previousFrontmostApp = NSWorkspace.shared.frontmostApplication
-        // window.alphaValue 保持 1。所有视觉淡入/淡出都走 contentView.layer.opacity,
-        // 跟 layer.transform 同一根管子,不会出现"layer 跑完 alpha 还在飞"的撕裂。
+        // 绝不能记成自己（菜单栏点击 / open -a / 设置窗会让 PasteClone 变成 frontmost）
+        rememberFrontmostApp()
         window.alphaValue = 1
-        // 复位 dismiss 期间设的 ignoresMouseEvents,让 HUD 重新接收鼠标事件
         window.ignoresMouseEvents = false
+        visualEffectView?.state = .active
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
 
         guard let contentView = window.contentView, let layer = contentView.layer else { return }
         updateShadowPath()
-        // 起始位置:从底部向下推 60pt 或卡片高度 45%(取大)。
-        // 如果 dismiss 跑到一半被打断,presentation layer 的 transform 已经有 translation,
-        // CASpringAnimation 会从那里接续(initialVelocity 走默认 0,但起点是当前值)。
-        let offset: CGFloat = max(60, finalFrame.height * 0.45)
+        // 更短位移 + 更硬弹簧 → 接近原版 Paste 的"按下即到"
+        let offset: CGFloat = max(36, finalFrame.height * 0.22)
         animateLayerIn(layer: layer, offset: offset)
 
         installKeyMonitor()
         installGlobalClickMonitor()
+
+        // 出窗后再刷数据；多数时候列表几乎不变，用户已看到 HUD
+        if !needsSyncReload {
+            viewModel.reloadPinboards()
+            viewModel.reload()
+        }
         NSLog("[PasteClone] show: visible=\(window.isVisible)")
     }
 
@@ -126,13 +143,13 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        // 物理参数:加快至接近原版 Paste 的入场速度,settlingDuration ≈ 0.18s。
+        // 更硬弹簧：settlingDuration ≈ 0.12s，按下后几乎立刻到位。
         let slide = CASpringAnimation(keyPath: "transform.translation.y")
         slide.fromValue = -offset
         slide.toValue = 0
-        slide.mass = 1
-        slide.stiffness = 500
-        slide.damping = 36
+        slide.mass = 0.8
+        slide.stiffness = 720
+        slide.damping = 42
         slide.initialVelocity = 0
         slide.duration = slide.settlingDuration
         slide.fillMode = .both
@@ -141,7 +158,7 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 0
         fade.toValue = 1
-        fade.duration = 0.09
+        fade.duration = 0.06
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         fade.fillMode = .both
         fade.isRemovedOnCompletion = true
@@ -176,6 +193,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         // 这是 paste 失败的根本原因 —— 没这两条的话,Paster 注入的 ⌘V 还会被 HUD 接住。
         window.ignoresMouseEvents = true
         window.resignKey()
+        // 隐藏期关掉 vibrancy 合成，降低后台 GPU 开销
+        visualEffectView?.state = .inactive
 
         // 标记这次 dismiss 的 nonce。如果在动画期间 show() 被调,
         // 那边会把 dismissNonce 自增 → 本次 completion 里发现 nonce 已变就直接放弃 orderOut。
@@ -249,18 +268,124 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         let selectedItems = viewModel.orderedMultiSelection()
         let items = selectedItems.isEmpty ? [viewModel.selectedItem].compactMap { $0 } : selectedItems
         guard !items.isEmpty else { return }
-        // 1. 先把焦点交还给唤起前的前台 App —— 它的文本输入光标会回到原位
-        let target = previousFrontmostApp
-        target?.activate(options: [])
-        // 2. 关 HUD
-        dismiss()
-        // 3. 等焦点完全回到目标 app（activate 是异步的）
-        try? await Task.sleep(for: .milliseconds(220))
-        if items.count == 1 {
-            await paster.paste(items[0], asPlainText: asPlainText)
+        await pasteItems(items, asPlainText: asPlainText)
+    }
+
+    /// 双击卡片时走这条：直接粘贴被点中的条目，不依赖 selectedIndex 是否已更新。
+    func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false) async {
+        await pasteItems([item], asPlainText: asPlainText)
+    }
+
+    private func pasteItems(_ items: [ClipboardItem], asPlainText: Bool) async {
+        guard !items.isEmpty else { return }
+        // 先快照数据：dismiss / reload 后 SwiftData 对象可能失效
+        let payloads = items.map(PastePayload.init)
+        let target = resolvedPasteTarget()
+        NSLog("[PasteClone] pasteItems count=%d target=%@ preview=%@",
+              payloads.count,
+              target?.bundleIdentifier ?? "nil",
+              String(payloads[0].preview.prefix(40)))
+
+        // 先摘掉监听，避免注入的 ⌘V / 点击被 HUD 吃掉
+        removeKeyMonitor()
+        removeGlobalClickMonitor()
+
+        // 粘贴路径立刻收窗（不做下沉动画），焦点才能干净交给目标 app
+        hideImmediatelyForPaste()
+
+        if let target {
+            // macOS 14+：activateIgnoringOtherApps 已无效果，改用 yieldActivation
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: target)
+            }
+            let ok = target.activate(options: [.activateAllWindows])
+            NSLog("[PasteClone] activate target=%@ ok=%d front=%@",
+                  target.bundleIdentifier ?? "?",
+                  ok ? 1 : 0,
+                  NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil")
+            if !ok {
+                _ = target.activate()
+            }
         } else {
-            await paster.pasteSequence(items)
+            NSLog("[PasteClone] no paste target — ⌘V will likely hit nothing useful")
         }
+
+        await waitUntilFrontmost(target, timeoutMs: 500)
+
+        if payloads.count == 1 {
+            await paster.paste(payloads[0], asPlainText: asPlainText, into: target)
+        } else {
+            await paster.pasteSequence(payloads, into: target)
+        }
+    }
+
+    /// 粘贴目标：唤起前记录的外部 app → 持续跟踪的最近外部 app → 当前 frontmost（排除自己）。
+    private func resolvedPasteTarget() -> NSRunningApplication? {
+        let candidates = [previousFrontmostApp, lastExternalFrontmostApp, Self.frontmostExternalApp()]
+        for app in candidates {
+            guard let app,
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier,
+                  !app.isTerminated else { continue }
+            return app
+        }
+        return nil
+    }
+
+    private func rememberFrontmostApp() {
+        if let app = Self.frontmostExternalApp() {
+            previousFrontmostApp = app
+            lastExternalFrontmostApp = app
+        }
+        // 若当前就是自己（设置窗 / Dock 点开），保留上一次记录的外部 app
+    }
+
+    private static func frontmostExternalApp() -> NSRunningApplication? {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            return front
+        }
+        return nil
+    }
+
+    /// 等到目标成为 frontmost，或超时。
+    private func waitUntilFrontmost(_ target: NSRunningApplication?, timeoutMs: Int) async {
+        guard let target else {
+            try? await Task.sleep(for: .milliseconds(200))
+            return
+        }
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while ContinuousClock.now < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+                // 焦点落稳再多等一丁点，避免 ⌘V 抢跑
+                try? await Task.sleep(for: .milliseconds(60))
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        NSLog("[PasteClone] waitUntilFrontmost timeout; front=%@",
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil")
+        try? await Task.sleep(for: .milliseconds(80))
+    }
+
+    /// 粘贴时瞬关 HUD：不做动画，避免窗口仍占 key / 仍接事件。
+    private func hideImmediatelyForPaste() {
+        guard let window else { return }
+        isDismissing = true
+        dismissNonce += 1
+        removeKeyMonitor()
+        removeGlobalClickMonitor()
+        window.ignoresMouseEvents = true
+        visualEffectView?.state = .inactive
+        if let layer = window.contentView?.layer {
+            layer.removeAllAnimations()
+            layer.opacity = 1
+            layer.transform = CATransform3DIdentity
+        }
+        window.orderOut(nil)
+        window.alphaValue = 1
+        window.ignoresMouseEvents = false
+        isDismissing = false
+        onDismiss?()
     }
 
     func copySelection(asPlainText: Bool = false) {
@@ -334,10 +459,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func embedSwiftUI(into panel: NSPanel) {
-        // 外层 wrapper:专门画阴影。masksToBounds=false 才不会裁阴影,
-        // 不画底色,把视觉效果完全交给内层 visual。
-        // dismiss 时整层 layer.transform 平移,阴影会跟着走 —— 不会留在原地。
-        let shadowContainer = NSView()
+        // 外层 wrapper:专门画阴影 + 吸收鼠标命中（透明窗口否则会点穿到下层 app）。
+        let shadowContainer = HUDHitAbsorbingView()
         shadowContainer.wantsLayer = true
         shadowContainer.layer?.masksToBounds = false
         shadowContainer.layer?.shadowColor = NSColor.black.cgColor
@@ -357,10 +480,12 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         visual.layer?.cornerCurve = .continuous   // iOS-style smooth corner,GPU 合成更省
         visual.layer?.masksToBounds = true        // 裁内容到圆角内
         visual.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        visualEffectView = visual
 
         let host = NSHostingView(rootView: HUDRootView(
             viewModel: viewModel,
             onCommit: { [weak self] in Task { await self?.pasteSelection() } },
+            onPasteItem: { [weak self] item in Task { await self?.pasteItem(item) } },
             onClose: { [weak self] in self?.dismiss() }
         ))
         host.translatesAutoresizingMaskIntoConstraints = false

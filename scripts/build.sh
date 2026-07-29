@@ -7,6 +7,7 @@
 #
 # Usage:
 #   ./scripts/build.sh             # build + sign + deploy + relaunch
+#   ./scripts/build.sh --release   # build the installable Release product
 #   ./scripts/build.sh --no-deploy # build + sign only (don't kill running app)
 #   ./scripts/build.sh --no-launch # build + sign + deploy, but don't open it
 #   ./scripts/build.sh --clean     # purge DerivedData then full build
@@ -22,8 +23,10 @@ set -euo pipefail
 DEPLOY=1
 LAUNCH=1
 CLEAN=0
+CONFIGURATION=Debug
 for arg in "$@"; do
     case "$arg" in
+        --release)    CONFIGURATION=Release ;;
         --no-deploy)  DEPLOY=0; LAUNCH=0 ;;
         --no-launch)  LAUNCH=0 ;;
         --clean)      CLEAN=1 ;;
@@ -77,17 +80,17 @@ if [[ "$CLEAN" -eq 1 ]]; then
 fi
 
 # ---- build ----
-log "xcodebuild Debug"
+log "xcodebuild $CONFIGURATION"
 # Use pipefail so xcodebuild failure aborts the script even when piped to grep.
 set -o pipefail
-if ! xcodebuild -project PasteClone.xcodeproj -scheme PasteClone -configuration Debug build \
+if ! xcodebuild -project PasteClone.xcodeproj -scheme PasteClone -configuration "$CONFIGURATION" build \
         2>&1 | tee /tmp/pasteclone-build.log | grep -E "error:|warning: .*error|BUILD " | tail -20; then
     die "xcodebuild failed — see /tmp/pasteclone-build.log"
 fi
 # Verify BUILD SUCCEEDED really appeared (grep can hide a fail in some Xcode versions)
 grep -q "BUILD SUCCEEDED" /tmp/pasteclone-build.log || die "BUILD did not succeed — see /tmp/pasteclone-build.log"
 
-BUILT=$(xcodebuild -project PasteClone.xcodeproj -scheme PasteClone -configuration Debug -showBuildSettings 2>/dev/null \
+BUILT=$(xcodebuild -project PasteClone.xcodeproj -scheme PasteClone -configuration "$CONFIGURATION" -showBuildSettings 2>/dev/null \
     | awk -F' = ' '/BUILT_PRODUCTS_DIR/{print $2; exit}')
 APP="$BUILT/PasteClone.app"
 [[ -d "$APP" ]] || die "built app not found at: $APP"

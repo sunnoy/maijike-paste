@@ -28,19 +28,20 @@ final class HotkeyCenter {
     }
 
     func register() {
-        KeyboardShortcuts.onKeyUp(for: .showHUD) { [weak self] in
+        // onKeyDown：按下立刻响应；onKeyUp 要等松手，体感慢半拍
+        KeyboardShortcuts.onKeyDown(for: .showHUD) { [weak self] in
             self?.hud?.toggle()
         }
-        KeyboardShortcuts.onKeyUp(for: .pastePlain) { [pasteLatestPlain] in
+        KeyboardShortcuts.onKeyDown(for: .pastePlain) { [pasteLatestPlain] in
             Task { @MainActor in await pasteLatestPlain() }
         }
-        KeyboardShortcuts.onKeyUp(for: .pasteStack) { [toggleStack] in
+        KeyboardShortcuts.onKeyDown(for: .pasteStack) { [toggleStack] in
             toggleStack()
         }
-        KeyboardShortcuts.onKeyUp(for: .nextPinboard) { [cyclePinboard] in
+        KeyboardShortcuts.onKeyDown(for: .nextPinboard) { [cyclePinboard] in
             cyclePinboard(true)
         }
-        KeyboardShortcuts.onKeyUp(for: .previousPinboard) { [cyclePinboard] in
+        KeyboardShortcuts.onKeyDown(for: .previousPinboard) { [cyclePinboard] in
             cyclePinboard(false)
         }
     }

@@ -287,7 +287,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 guard let stack else { return }
                 if let head = stack.popHead() {
                     Task { @MainActor in
-                        interceptor?.suspend {}
+                        interceptor?.pauseInterception()
+                        defer { interceptor?.resumeInterception() }
                         await env.paster.paste(head)
                     }
                 } else {

@@ -43,8 +43,8 @@ targets:
       properties:
         CFBundleName: PasteClone
         CFBundleDisplayName: PasteClone
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.1.2"
+        CFBundleVersion: "3"
         LSUIElement: true
         LSMinimumSystemVersion: "15.0"
         NSPasteboardUsageDescription: "PasteClone monitors the clipboard to build a searchable history."
@@ -56,8 +56,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.research.pasteclone
         CODE_SIGN_ENTITLEMENTS: PasteClone/Resources/PasteClone.entitlements
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.1.2"
+        CURRENT_PROJECT_VERSION: "3"
         ENABLE_PREVIEWS: YES
         GENERATE_INFOPLIST_FILE: NO
   PasteCloneTests:
@@ -76,6 +76,10 @@ schemes:
       targets:
         PasteClone: all
         PasteCloneTests: [test]
+      preActions:
+        - name: Bump PasteClone Version
+          script: '"$SRCROOT/scripts/bump-version.sh"'
+          settingsTarget: PasteClone
     run:
       config: Debug
     test:

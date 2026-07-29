@@ -27,6 +27,9 @@ final class HUDPanel: NSPanel {
         // Make the panel actually accept becoming key so windowDidResignKey fires.
         self.becomesKeyOnlyIfNeeded = false
         self.worksWhenModal = true
+        // 透明 borderless 窗口默认可能把点击漏给下层 app；强制接收
+        self.ignoresMouseEvents = false
+        self.acceptsMouseMovedEvents = true
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .transient, .ignoresCycle]
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
@@ -34,4 +37,14 @@ final class HUDPanel: NSPanel {
         // 自己驱动,不需要 AppKit 给我们再加一次默认的 fade-in/out。
         self.animationBehavior = .none
     }
+}
+
+/// 透明窗口的 contentView：bounds 内 hitTest 绝不为 nil，避免点击穿透到下层 app。
+final class HUDHitAbsorbingView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point) else { return nil }
+        return super.hitTest(point) ?? self
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

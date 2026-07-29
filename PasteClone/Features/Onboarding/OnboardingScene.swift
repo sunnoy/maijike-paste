@@ -230,6 +230,7 @@ private struct ActivationShortcutStep: View {
 
 private struct RunInBackgroundStep: View {
     @AppStorage("launchAtLogin") private var launchAtLogin: Bool = false
+    @State private var loginItemMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -240,10 +241,26 @@ private struct RunInBackgroundStep: View {
             Form {
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, newValue in
-                        try? LoginItem.setEnabled(newValue)
+                        do {
+                            try LoginItem.setEnabled(newValue)
+                            loginItemMessage = LoginItem.status.userMessage
+                        } catch {
+                            loginItemMessage = error.localizedDescription
+                            launchAtLogin = LoginItem.isEnabled
+                        }
                     }
             }
             .formStyle(.grouped)
+
+            if let loginItemMessage {
+                Text(loginItemMessage)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Text("Tip: put PasteClone in /Applications. Apps run from Xcode’s build folder often fail Login Item registration.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
         }
     }
 }

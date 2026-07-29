@@ -112,9 +112,25 @@ final class AppSettings: ObservableObject {
         observe(Keys.autoBackupLastAt) { [weak self] in
             self?.autoBackupLastAt = UserDefaults.standard.object(forKey: Keys.autoBackupLastAt) as? Date
         }
+
+        // 只在 launchAtLogin 真的变了才碰 SMAppService ——
+        // UserDefaults.didChangeNotification 会在任意 key 变化时广播，盲目 register/unregister 会搞挂登录项。
+        var lastLaunchAtLogin = d.bool(forKey: Keys.launchAtLogin)
         observe(Keys.launchAtLogin) {
             let on = UserDefaults.standard.bool(forKey: Keys.launchAtLogin)
-            try? LoginItem.setEnabled(on)
+            guard on != lastLaunchAtLogin else { return }
+            lastLaunchAtLogin = on
+            do {
+                try LoginItem.setEnabled(on)
+            } catch {
+                NSLog("[PasteClone] LoginItem.setEnabled(\(on)) failed: \(error.localizedDescription)")
+                // 注册失败时把开关拨回与系统一致，避免 UI 显示已开但实际没注册
+                let actuallyOn = LoginItem.isEnabled
+                if actuallyOn != on {
+                    lastLaunchAtLogin = actuallyOn
+                    UserDefaults.standard.set(actuallyOn, forKey: Keys.launchAtLogin)
+                }
+            }
         }
     }
 

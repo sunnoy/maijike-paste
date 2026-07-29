@@ -34,21 +34,27 @@ enum ThumbnailBackfill {
         }
 
         let targets = allItems.filter {
-            $0.thumbnailData == nil && ($0.imageData != nil || $0.imageFullData != nil)
+            ($0.thumbnailData == nil && ($0.imageData != nil || $0.imageFullData != nil))
+            || (($0.imageData != nil || $0.imageFullData != nil) && $0.imagePixelWidth == 0)
         }
         guard !targets.isEmpty else { return }
         NSLog("[ThumbnailBackfill] backfill \(targets.count) items")
 
         var batch = 0
         for item in targets {
-            // 取出原图 data,压缩工作在 background detached task 里做,避免阻塞主线程
-            let data = item.imageData ?? item.imageFullData
+            let data = item.imageFullData ?? item.imageData
             guard let data else { continue }
-            let thumb: Data? = await Task.detached(priority: .utility) {
-                ThumbnailGenerator.makeThumbnail(from: data)
+            let result: (thumb: Data?, width: Int, height: Int) = await Task.detached(priority: .utility) {
+                let thumb = ThumbnailGenerator.makeThumbnail(from: data)
+                let dims = PasteboardReader.imageDimensions(from: data)
+                return (thumb, dims?.width ?? 0, dims?.height ?? 0)
             }.value
-            if let thumb {
+            if item.thumbnailData == nil, let thumb = result.thumb {
                 item.thumbnailData = thumb
+            }
+            if item.imagePixelWidth == 0, result.width > 0 {
+                item.imagePixelWidth = result.width
+                item.imagePixelHeight = result.height
             }
             batch += 1
             if batch.isMultiple(of: 20) {

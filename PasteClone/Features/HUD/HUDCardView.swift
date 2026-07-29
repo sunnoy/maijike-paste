@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import SwiftUI
 
 /// HUDCardView 每次 body 都会被调用,RelativeDateTimeFormatter 内部维护 locale / calendar /
@@ -143,20 +142,27 @@ struct HUDCardView: View {
     }
 
     private var timeAgo: String {
-        sharedRelativeFormatter.localizedString(for: item.createdAt, relativeTo: .now)
+        // 按「当前分钟」取整，同分钟内多次 body 重算复用同一字符串。
+        let bucket = Int(Date().timeIntervalSince1970 / 60)
+        if let cached = Self.timeAgoCache[item.id], cached.bucket == bucket {
+            return cached.text
+        }
+        let flooredNow = Date(timeIntervalSince1970: TimeInterval(bucket * 60))
+        let text = sharedRelativeFormatter.localizedString(for: item.createdAt, relativeTo: flooredNow)
+        Self.timeAgoCache[item.id] = (bucket, text)
+        if Self.timeAgoCache.count > 400 {
+            Self.timeAgoCache = Dictionary(uniqueKeysWithValues: Self.timeAgoCache.suffix(200))
+        }
+        return text
     }
+
+    nonisolated(unsafe) private static var timeAgoCache: [UUID: (bucket: Int, text: String)] = [:]
 
     private var metaText: String {
         switch item.primaryKind {
         case .image:
-            // 直接读 CGImage 的 pixel 宽高(走 NSCache 命中,几乎零成本)
-            // 注意:缩略图的 pixel 是缩放后的,所以仍优先看原图 metadata
-            if let data = item.imageFullData ?? item.imageData,
-               let src = CGImageSourceCreateWithData(data as CFData, nil),
-               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-               let w = props[kCGImagePropertyPixelWidth] as? Int,
-               let h = props[kCGImagePropertyPixelHeight] as? Int {
-                return "\(w) × \(h)"
+            if item.imagePixelWidth > 0, item.imagePixelHeight > 0 {
+                return "\(item.imagePixelWidth) × \(item.imagePixelHeight)"
             }
             return "Image"
         case .file:

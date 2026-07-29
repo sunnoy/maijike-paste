@@ -18,13 +18,13 @@ enum ThumbnailGenerator {
     // MARK: 写入路径
 
     /// 从一份完整图像数据生成缩略图 Data。返回 nil 表示输入不是合法图。
-    /// maxPixelEdge 是逻辑像素,函数内部会按当前屏幕 backingScale 放大。
-    static func makeThumbnail(from imageData: Data, maxPixelEdge: CGFloat = 512) -> Data? {
+    /// maxPixelEdge 是逻辑像素；`scale` 由调用方传入（后台线程不要碰 NSScreen）。
+    static func makeThumbnail(from imageData: Data, maxPixelEdge: CGFloat = 512, scale: CGFloat? = nil) -> Data? {
         let signpost = HUDSignpost.begin(.thumbnailMake)
         defer { HUDSignpost.end(.thumbnailMake, signpost) }
         guard let src = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-        let maxSize = maxPixelEdge * scale
+        let resolvedScale = scale ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let maxSize = maxPixelEdge * resolvedScale
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
