@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftData
 
@@ -40,12 +41,14 @@ enum ThumbnailBackfill {
         guard !targets.isEmpty else { return }
         NSLog("[ThumbnailBackfill] backfill \(targets.count) items")
 
+        let screenScale = NSScreen.main?.backingScaleFactor ?? 2.0
+
         var batch = 0
         for item in targets {
             let data = item.imageFullData ?? item.imageData
             guard let data else { continue }
             let result: (thumb: Data?, width: Int, height: Int) = await Task.detached(priority: .utility) {
-                let thumb = ThumbnailGenerator.makeThumbnail(from: data)
+                let thumb = ThumbnailGenerator.makeThumbnail(from: data, scale: screenScale)
                 let dims = PasteboardReader.imageDimensions(from: data)
                 return (thumb, dims?.width ?? 0, dims?.height ?? 0)
             }.value

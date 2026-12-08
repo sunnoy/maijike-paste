@@ -2,7 +2,16 @@ import AppKit
 import LinkPresentation
 import SwiftUI
 
-enum PreviewMode { case card, full }
+enum PreviewMode: Hashable { case card, full }
+
+private struct PreviewTaskKey: Hashable {
+    let id: UUID
+    let mode: PreviewMode
+}
+
+private struct SendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
 
 struct PreviewRenderer: View {
     let item: ClipboardItem
@@ -27,8 +36,11 @@ struct PreviewRenderer: View {
 }
 
 private struct TextPreview: View {
+    private static let maxHighlightLength = 20_000
+
     let item: ClipboardItem
     let mode: PreviewMode
+    @State private var highlighted: NSAttributedString?
 
     var body: some View {
         let text = item.plainText ?? item.preview
@@ -39,16 +51,56 @@ private struct TextPreview: View {
                     .lineLimit(8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(8)
+            } else if let highlighted {
+                CodeView(attributed: highlighted)
             } else {
-                CodeView(text: text, language: CodeHighlighter.detectLanguage(in: text))
+                ScrollView {
+                    Text(String(text.prefix(2_000)))
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Color(white: 0.85))
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(12)
+                }
+                .background(Color(white: 0.12))
+            }
+        }
+        .task(id: PreviewTaskKey(id: item.id, mode: mode)) {
+            guard mode == .full else {
+                highlighted = nil
+                return
+            }
+            highlighted = nil
+            // 让出当前布局帧，先渲染轻量占位
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+
+            let fullText = item.plainText ?? item.preview
+            let isTruncated = fullText.count > Self.maxHighlightLength
+            let capped = isTruncated ? String(fullText.prefix(Self.maxHighlightLength)) : fullText
+            let language = CodeHighlighter.detectLanguage(in: capped)
+            let base = CodeHighlighter.shared.highlight(capped, languageHint: language)
+            guard !Task.isCancelled else { return }
+
+            if isTruncated {
+                let mutable = NSMutableAttributedString(attributedString: base)
+                let notice = NSAttributedString(
+                    string: "\n\n… (syntax highlighting capped at \(Self.maxHighlightLength) characters; \(fullText.count) total)",
+                    attributes: [
+                        .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                    ]
+                )
+                mutable.append(notice)
+                highlighted = mutable
+            } else {
+                highlighted = base
             }
         }
     }
 }
 
 private struct CodeView: NSViewRepresentable {
-    let text: String
-    let language: String?
+    let attributed: NSAttributedString
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
@@ -62,25 +114,45 @@ private struct CodeView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let tv = scroll.documentView as? NSTextView else { return }
-        let attr = CodeHighlighter.shared.highlight(text, languageHint: language)
-        tv.textStorage?.setAttributedString(attr)
+        (scroll.documentView as? NSTextView)?.textStorage?.setAttributedString(attributed)
     }
 }
 
 private struct RichTextPreview: View {
     let item: ClipboardItem
     let mode: PreviewMode
+    @State private var attributed: NSAttributedString?
 
     var body: some View {
-        if let rtf = item.rtfData,
-           let attr = NSAttributedString(rtf: rtf, documentAttributes: nil) {
-            AttributedTextView(attributed: attr)
-        } else if let html = item.htmlData,
-                  let attr = NSAttributedString(html: html, options: [.characterEncoding: String.Encoding.utf8.rawValue], documentAttributes: nil) {
-            AttributedTextView(attributed: attr)
-        } else {
-            Text(item.plainText ?? item.preview)
+        Group {
+            if let attributed {
+                AttributedTextView(attributed: attributed)
+            } else {
+                Text(item.plainText ?? item.preview)
+                    .font(.system(size: 12))
+                    .lineLimit(mode == .card ? 8 : nil)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(8)
+            }
+        }
+        .task(id: item.id) {
+            attributed = nil
+            if let rtf = item.rtfData {
+                let box = await Task.detached(priority: .userInitiated) {
+                    SendableBox(value: NSAttributedString(rtf: rtf, documentAttributes: nil))
+                }.value
+                guard !Task.isCancelled else { return }
+                attributed = box.value
+            } else if let html = item.htmlData {
+                // NSAttributedString(html:) 内部走 WebKit，需在主线程执行；yield 让出当前帧
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                attributed = NSAttributedString(
+                    html: html,
+                    options: [.characterEncoding: String.Encoding.utf8.rawValue],
+                    documentAttributes: nil
+                )
+            }
         }
     }
 }
@@ -105,45 +177,111 @@ private struct AttributedTextView: NSViewRepresentable {
 private struct ImagePreview: View {
     let item: ClipboardItem
     let mode: PreviewMode
+    @State private var loadedImage: NSImage?
+    @State private var didAttemptLoad = false
 
     var body: some View {
-        if let data = item.imageData ?? item.imageFullData,
-           let nsImage = NSImage(data: data) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(4)
-        } else {
-            Text("(no image)")
+        Group {
+            if mode == .card,
+               let thumbData = item.thumbnailData,
+               let thumbImage = ThumbnailGenerator.nsImage(from: thumbData) {
+                imageView(thumbImage)
+            } else if let loadedImage {
+                imageView(loadedImage)
+            } else if mode == .full,
+                      let thumbData = item.thumbnailData,
+                      let thumbImage = ThumbnailGenerator.nsImage(from: thumbData) {
+                imageView(thumbImage)
+            } else if didAttemptLoad || (item.imageData == nil && item.imageFullData == nil) {
+                Text("(no image)")
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: PreviewTaskKey(id: item.id, mode: mode)) {
+            if mode == .card && item.thumbnailData != nil {
+                loadedImage = nil
+                didAttemptLoad = false
+                return
+            }
+            loadedImage = nil
+            didAttemptLoad = false
+            let data = mode == .full
+                ? (item.imageFullData ?? item.imageData)
+                : (item.imageData ?? item.imageFullData)
+            guard let data else {
+                didAttemptLoad = true
+                return
+            }
+            let box = await Task.detached(priority: .userInitiated) {
+                SendableBox(value: NSImage(data: data))
+            }.value
+            guard !Task.isCancelled else { return }
+            loadedImage = box.value
+            didAttemptLoad = true
         }
     }
+
+    private func imageView(_ nsImage: NSImage) -> some View {
+        Image(nsImage: nsImage)
+            .resizable()
+            .scaledToFit()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(4)
+    }
+}
+
+private struct ResolvedFile: Identifiable, @unchecked Sendable {
+    let url: URL
+    let icon: NSImage
+    var id: URL { url }
 }
 
 private struct FilePreview: View {
     let item: ClipboardItem
     let mode: PreviewMode
+    @State private var resolvedFiles: [ResolvedFile] = []
+    @State private var didLoad = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(resolvedURLs(), id: \.self) { url in
-                HStack(spacing: 6) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
-                        .resizable()
-                        .frame(width: 16, height: 16)
-                    Text(url.lastPathComponent)
-                        .lineLimit(1)
+            if !resolvedFiles.isEmpty {
+                ForEach(resolvedFiles) { file in
+                    HStack(spacing: 6) {
+                        Image(nsImage: file.icon)
+                            .resizable()
+                            .frame(width: 16, height: 16)
+                        Text(file.url.lastPathComponent)
+                            .lineLimit(1)
+                    }
                 }
+            } else if !item.preview.isEmpty {
+                Text(item.preview)
+                    .font(.system(size: 12))
+                    .foregroundStyle(didLoad ? .primary : .secondary)
+                    .lineLimit(3)
             }
         }
         .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private func resolvedURLs() -> [URL] {
-        item.fileBookmarks.compactMap { data in
-            var stale = false
-            return try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        .task(id: item.id) {
+            resolvedFiles = []
+            didLoad = false
+            let bookmarks = item.fileBookmarks
+            guard !bookmarks.isEmpty else {
+                didLoad = true
+                return
+            }
+            let files = await Task.detached(priority: .userInitiated) {
+                BookmarkResolver.resolve(bookmarks).map { url in
+                    ResolvedFile(url: url, icon: NSWorkspace.shared.icon(forFile: url.path))
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            resolvedFiles = files
+            didLoad = true
         }
     }
 }
@@ -169,10 +307,17 @@ private struct LinkPreview: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .task {
-            if let str = item.webURLString, let url = URL(string: str) {
-                self.metadata = await LinkMetadataLoader.shared.metadata(for: url)
+        .task(id: mode == .full ? item.webURLString : nil) {
+            guard mode == .full,
+                  let str = item.webURLString,
+                  let url = URL(string: str) else {
+                metadata = nil
+                return
             }
+            metadata = nil
+            let fetched = await LinkMetadataLoader.shared.metadata(for: url)
+            guard !Task.isCancelled else { return }
+            metadata = fetched
         }
     }
 }

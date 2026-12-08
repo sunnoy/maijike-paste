@@ -14,7 +14,27 @@ final class AppColorExtractor {
         let icon: NSImage?
     }
 
-    private var cache: [String: Entry] = [:]
+    private final class CacheRecord {
+        let entry: Entry
+        /// 是否已完成本进程内的图标/主色解析（包括负结果：已卸载 app 查不到图标也记为 true，避免每次 render 重复触发）
+        let iconResolved: Bool
+
+        init(entry: Entry, iconResolved: Bool) {
+            self.entry = entry
+            self.iconResolved = iconResolved
+        }
+    }
+
+    private struct EnrichmentResult: @unchecked Sendable {
+        let icon: NSImage?
+        let computedColor: NSColor?
+    }
+
+    private let cache: NSCache<NSString, CacheRecord> = {
+        let c = NSCache<NSString, CacheRecord>()
+        c.countLimit = 256
+        return c
+    }()
     private var inflight: Set<String> = []
     private let fallbackColor = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.18, alpha: 1)
     private lazy var fallbackEntry = Entry(color: fallbackColor, onColor: Self.onColor(for: fallbackColor), icon: nil)
@@ -25,7 +45,8 @@ final class AppColorExtractor {
         if let stored = UserDefaults.standard.dictionary(forKey: persistenceKey) as? [String: UInt] {
             for (bundleID, hex) in stored {
                 let c = NSColor(srgbHex: UInt32(hex))
-                cache[bundleID] = Entry(color: c, onColor: Self.onColor(for: c), icon: nil)
+                let entry = Entry(color: c, onColor: Self.onColor(for: c), icon: nil)
+                cache.setObject(CacheRecord(entry: entry, iconResolved: false), forKey: bundleID as NSString)
             }
         }
     }
@@ -77,16 +98,17 @@ final class AppColorExtractor {
     /// 主入口：有缓存立刻返回；缺 icon / 未知 app 时异步补齐，不堵 HUD 首帧。
     func entry(forBundleID bundleID: String?) -> Entry {
         guard let bundleID, !bundleID.isEmpty else { return fallbackEntry }
-        if let cached = cache[bundleID], cached.icon != nil {
-            return cached
-        }
-        if let cached = cache[bundleID] {
-            scheduleEnrichment(bundleID: bundleID, knownColor: cached.color)
-            return cached
+        let key = bundleID as NSString
+        if let cached = cache.object(forKey: key) {
+            if cached.iconResolved {
+                return cached.entry
+            }
+            scheduleEnrichment(bundleID: bundleID, knownColor: cached.entry.color)
+            return cached.entry
         }
         if let verified = verifiedPalette[bundleID] {
             let entry = Entry(color: verified, onColor: Self.onColor(for: verified), icon: nil)
-            cache[bundleID] = entry
+            cache.setObject(CacheRecord(entry: entry, iconResolved: false), forKey: key)
             persist(bundleID, color: verified)
             scheduleEnrichment(bundleID: bundleID, knownColor: verified)
             return entry
@@ -98,25 +120,29 @@ final class AppColorExtractor {
 
     private func scheduleEnrichment(bundleID: String, knownColor: NSColor?) {
         guard !inflight.contains(bundleID) else { return }
-        if let cached = cache[bundleID], cached.icon != nil { return }
+        if let cached = cache.object(forKey: bundleID as NSString), cached.iconResolved { return }
         inflight.insert(bundleID)
 
+        let needsColor = (knownColor == nil)
         Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                let icon = Self.lookupIcon(for: bundleID)
+                let computedColor = needsColor ? icon.flatMap(Self.dominantColor(of:)) : nil
+                return EnrichmentResult(icon: icon, computedColor: computedColor)
+            }.value
+
             guard let self else { return }
-            // 让出当前 HUD 布局帧，再算色/取 icon
-            await Task.yield()
-            let icon = self.lookupIcon(for: bundleID)
-            let color = knownColor
-                ?? icon.flatMap(Self.dominantColor(of:))
-                ?? self.fallbackColor
-            let entry = Entry(color: color, onColor: Self.onColor(for: color), icon: icon)
-            self.cache[bundleID] = entry
-            self.persist(bundleID, color: color)
+            let color = knownColor ?? result.computedColor ?? self.fallbackColor
+            let entry = Entry(color: color, onColor: Self.onColor(for: color), icon: result.icon)
+            self.cache.setObject(CacheRecord(entry: entry, iconResolved: true), forKey: bundleID as NSString)
+            if knownColor != nil || result.computedColor != nil {
+                self.persist(bundleID, color: color)
+            }
             self.inflight.remove(bundleID)
         }
     }
 
-    private func lookupIcon(for bundleID: String) -> NSImage? {
+    nonisolated private static func lookupIcon(for bundleID: String) -> NSImage? {
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             return NSWorkspace.shared.icon(forFile: url.path)
         }
@@ -129,55 +155,71 @@ final class AppColorExtractor {
         return lum > 0.6 ? NSColor(white: 0, alpha: 0.85) : .white
     }
 
-    private static func dominantColor(of image: NSImage) -> NSColor? {
-        let targetSize = NSSize(width: 32, height: 32)
-        guard let tiff = image.tiffRepresentation,
-              let src = NSBitmapImageRep(data: tiff) else { return nil }
+    nonisolated private static func dominantColor(of image: NSImage) -> NSColor? {
+        var proposedRect = NSRect(x: 0, y: 0, width: 32, height: 32)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return nil
+        }
 
-        let resized = NSImage(size: targetSize)
-        resized.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        src.draw(in: NSRect(origin: .zero, size: targetSize),
-                 from: .zero,
-                 operation: .copy,
-                 fraction: 1.0,
-                 respectFlipped: false,
-                 hints: nil)
-        resized.unlockFocus()
+        let width = 32
+        let height = 32
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
 
-        guard let tiff2 = resized.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff2) else { return nil }
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: &pixels,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         var buckets: [UInt32: (count: Int, r: CGFloat, g: CGFloat, b: CGFloat)] = [:]
-        let w = rep.pixelsWide
-        let h = rep.pixelsHigh
+        var avgR: CGFloat = 0
+        var avgG: CGFloat = 0
+        var avgB: CGFloat = 0
+        var avgCount: CGFloat = 0
 
-        for y in 0..<h {
-            for x in 0..<w {
-                guard let px = rep.colorAt(x: x, y: y) else { continue }
-                let alpha = px.alphaComponent
-                guard alpha > 0.5 else { continue }
-                guard let s = px.usingColorSpace(.sRGB) else { continue }
-                let r = s.redComponent
-                let g = s.greenComponent
-                let b = s.blueComponent
-                let maxC = max(r, g, b)
-                let minC = min(r, g, b)
-                let sat = maxC == 0 ? 0 : (maxC - minC) / maxC
-                let bri = maxC
-                if bri < 0.18 || bri > 0.96 { continue }
-                if sat < 0.18 { continue }
-                let rb = UInt32(r * 7)
-                let gb = UInt32(g * 7)
-                let bb = UInt32(b * 7)
-                let key = rb * 64 + gb * 8 + bb
-                let prev = buckets[key] ?? (0, 0, 0, 0)
-                buckets[key] = (prev.count + 1, prev.r + r, prev.g + g, prev.b + b)
-            }
+        for offset in stride(from: 0, to: pixels.count, by: bytesPerPixel) {
+            let aByte = pixels[offset + 3]
+            guard aByte > 127 else { continue }
+            let alphaF = CGFloat(aByte)
+            // premultipliedLast → 还原非预乘 sRGB 分量
+            let r = min(1, CGFloat(pixels[offset]) / alphaF)
+            let g = min(1, CGFloat(pixels[offset + 1]) / alphaF)
+            let b = min(1, CGFloat(pixels[offset + 2]) / alphaF)
+
+            avgR += r
+            avgG += g
+            avgB += b
+            avgCount += 1
+
+            let maxC = max(r, g, b)
+            let minC = min(r, g, b)
+            let sat = maxC == 0 ? 0 : (maxC - minC) / maxC
+            let bri = maxC
+            if bri < 0.18 || bri > 0.96 { continue }
+            if sat < 0.18 { continue }
+            let rb = UInt32(r * 7)
+            let gb = UInt32(g * 7)
+            let bb = UInt32(b * 7)
+            let key = rb * 64 + gb * 8 + bb
+            let prev = buckets[key] ?? (0, 0, 0, 0)
+            buckets[key] = (prev.count + 1, prev.r + r, prev.g + g, prev.b + b)
         }
 
         guard let best = buckets.max(by: { $0.value.count < $1.value.count }) else {
-            return averageOpaqueColor(rep: rep)
+            guard avgCount > 0 else { return nil }
+            return NSColor(srgbRed: avgR / avgCount, green: avgG / avgCount, blue: avgB / avgCount, alpha: 1)
         }
         let n = CGFloat(best.value.count)
         var r = best.value.r / n
@@ -193,19 +235,6 @@ final class AppColorExtractor {
             r = s.redComponent; g = s.greenComponent; b = s.blueComponent
         }
         return NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
-    }
-
-    private static func averageOpaqueColor(rep: NSBitmapImageRep) -> NSColor? {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, n: CGFloat = 0
-        for y in 0..<rep.pixelsHigh {
-            for x in 0..<rep.pixelsWide {
-                guard let px = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                      px.alphaComponent > 0.5 else { continue }
-                r += px.redComponent; g += px.greenComponent; b += px.blueComponent; n += 1
-            }
-        }
-        guard n > 0 else { return nil }
-        return NSColor(srgbRed: r / n, green: g / n, blue: b / n, alpha: 1)
     }
 }
 

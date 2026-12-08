@@ -23,7 +23,7 @@ enum ThumbnailGenerator {
         let signpost = HUDSignpost.begin(.thumbnailMake)
         defer { HUDSignpost.end(.thumbnailMake, signpost) }
         guard let src = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
-        let resolvedScale = scale ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let resolvedScale = scale ?? (Thread.isMainThread ? (NSScreen.main?.backingScaleFactor ?? 2.0) : 2.0)
         let maxSize = maxPixelEdge * resolvedScale
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
