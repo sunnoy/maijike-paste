@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         environment?.watcher.stop()
+        environment?.stackInterceptor.stop()
     }
 }
 
@@ -89,7 +90,7 @@ final class ActivationPolicyCoordinator {
         guard NSApp.activationPolicy() == .regular else { return }
         let hasVisibleRegularWindow = NSApp.windows.contains { win in
             guard win !== closingWindow, win.isVisible else { return false }
-            if win is HUDPanel { return false }
+            if win is HUDPanel || win.styleMask.contains(.nonactivatingPanel) { return false }
             if win.level != .normal { return false }
             if !win.styleMask.contains(.titled) { return false }
             let className = String(describing: type(of: win))

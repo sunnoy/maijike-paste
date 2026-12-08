@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 
 @MainActor
@@ -8,6 +9,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let environment: AppEnvironment
     private weak var hud: HUDWindowController?
     private var cancellables = Set<AnyCancellable>()
+    private var isObservingStack = false
 
     private let contextMenu = NSMenu()
 
@@ -33,7 +35,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func configureButton() {
         guard let button = statusItem.button else { return }
-        // 左键弹 HUD，右键 / Control+左键 / 长按弹菜单
         button.target = self
         button.action = #selector(handleButtonClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -41,22 +42,56 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func observeStackAndWatcher() {
-        // ClipboardWatcher 是 ObservableObject —— 暂停状态变化时刷新
         environment.watcher.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 DispatchQueue.main.async { self?.refreshButton() }
             }
             .store(in: &cancellables)
-        // PasteStack 是 @Observable，没有 objectWillChange；在 toggleStack 后手动刷新即可
 
-        // 新条目入库 → 图标闪动
         NotificationCenter.default.publisher(for: .clipboardItemCaptured)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.pulseIcon()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .localStoreDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshButton()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .localStoreDidReset)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshButton()
+            }
+            .store(in: &cancellables)
+
+        startStackObservation()
+    }
+
+    private func startStackObservation() {
+        guard !isObservingStack else { return }
+        isObservingStack = true
+        scheduleStackObservation()
+    }
+
+    private func scheduleStackObservation() {
+        guard isObservingStack else { return }
+        withObservationTracking {
+            _ = environment.stack.isActive
+            _ = environment.stack.items.count
+            _ = environment.stack.canUndo
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isObservingStack else { return }
+                self.refreshButton()
+                self.scheduleStackObservation()
+            }
+        }
     }
 
     private func refreshButton() {
@@ -64,12 +99,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let paused = environment.watcher.isPaused
         let stackOn = environment.stack.isActive
 
-        // Stack 激活 → 实色 paperclip；暂停 → fill 形态；正常 → outline
         let symbol: String
         if stackOn {
             symbol = "doc.on.clipboard.fill"
         } else if paused {
-            symbol = "clipboard.fill"  // fallback to doc.on.clipboard.fill if not available
+            symbol = "clipboard.fill"
         } else {
             symbol = "doc.on.clipboard"
         }
@@ -77,7 +111,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             ?? NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "PasteClone")
         button.image = img
 
-        // Stack 激活时图标变 accent 色（非 template）以示强调
         if stackOn {
             button.image?.isTemplate = false
             button.contentTintColor = NSColor.controlAccentColor
@@ -95,16 +128,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// 新条目入库时短暂闪动一下（淡出再淡入）
     func pulseIcon() {
         guard let button = statusItem.button else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.08
             button.animator().alphaValue = 0.35
         }, completionHandler: {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                button.animator().alphaValue = 1.0
+            Task { @MainActor in
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    button.animator().alphaValue = 1.0
+                }
             }
         })
     }
@@ -119,16 +153,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let rightClick = event?.type == .rightMouseUp
         let ctrlHeld = event?.modifierFlags.contains(.control) == true
         if rightClick || ctrlHeld {
-            // 弹菜单：先填充再 popUp
             rebuildContextMenu()
             statusItem.menu = contextMenu
             statusItem.button?.performClick(nil)
-            // popUp 关闭后清掉 menu 让左键回到弹 HUD
             DispatchQueue.main.async { [weak self] in
                 self?.statusItem.menu = nil
             }
         } else {
-            // 左键直接 toggle HUD
             hud?.toggle()
         }
     }
@@ -156,9 +187,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         stackItem.target = self
         menu.addItem(stackItem)
 
+        if stack.isActive && !stack.items.isEmpty {
+            let pasteAllItem = NSMenuItem(
+                title: "Paste All from Stack (\(stack.count))",
+                action: #selector(pasteAllFromStack),
+                keyEquivalent: "v"
+            )
+            pasteAllItem.keyEquivalentModifierMask = [.control, .option, .command]
+            pasteAllItem.target = self
+            menu.addItem(pasteAllItem)
+        }
+
+        if stack.canUndo {
+            let undoStackItem = NSMenuItem(
+                title: "Undo Paste Stack",
+                action: #selector(undoStack),
+                keyEquivalent: ""
+            )
+            undoStackItem.target = self
+            menu.addItem(undoStackItem)
+        }
+
         menu.addItem(.separator())
 
-        // 3. Pause Paste — 状态条目 + 子菜单 / Resume
+        // 3. Pause Paste
         if environment.watcher.isPaused {
             let pausedLabel = NSMenuItem(title: pauseStateText(), action: nil, keyEquivalent: "")
             pausedLabel.isEnabled = false
@@ -174,7 +226,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // 4. Recent Items 子菜单
+        // 4. Recent Items
         let recentMenu = NSMenuItem(title: "Recent Items", action: nil, keyEquivalent: "")
         recentMenu.submenu = recentItemsSubmenu()
         menu.addItem(recentMenu)
@@ -186,7 +238,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         prefsItem.target = self
         menu.addItem(prefsItem)
 
-        // 5. Accessibility 引导（仅在未授权时显示）
         if !AXTrust.isTrusted {
             let axItem = NSMenuItem(
                 title: "Grant Accessibility Access…",
@@ -214,8 +265,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func recentItemsSubmenu() -> NSMenu {
         let menu = NSMenu()
-        environment.hudViewModel.reload()
-        let recent = Array(environment.hudViewModel.items.prefix(10))
+        let recent = environment.store.fetchItems(limit: 10)
         if recent.isEmpty {
             let empty = NSMenuItem(title: "No clips yet", action: nil, keyEquivalent: "")
             empty.isEnabled = false
@@ -223,7 +273,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return menu
         }
         for (idx, item) in recent.enumerated() {
-            let title = item.preview
+            let displaySource = environment.hudViewModel.isPrivacyMasked(item)
+                ? "Private item"
+                : item.preview
+            let title = displaySource
                 .replacingOccurrences(of: "\n", with: " ")
                 .prefix(60)
             let mi = NSMenuItem(
@@ -276,28 +329,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func showHUD() { hud?.toggle() }
 
     @objc private func toggleStack() {
-        let stack = environment.stack
-        let interceptor = environment.stackInterceptor
-        if stack.isActive {
-            stack.deactivate()
-            interceptor.stop()
-        } else {
-            stack.activate()
-            interceptor.onCommandV = { [weak stack, weak interceptor, env = environment] in
-                guard let stack else { return }
-                if let head = stack.popHead() {
-                    Task { @MainActor in
-                        interceptor?.pauseInterception()
-                        defer { interceptor?.resumeInterception() }
-                        await env.paster.paste(head)
-                    }
-                } else {
-                    interceptor?.stop()
-                }
-            }
-            interceptor.start()
-        }
+        environment.togglePasteStack()
         refreshButton()
+    }
+
+    @objc private func pasteAllFromStack() {
+        Task { await environment.pasteAllFromStack() }
+    }
+
+    @objc private func undoStack() {
+        environment.undoPasteStack()
     }
 
     @objc private func pause(_ sender: NSMenuItem) {
@@ -310,9 +351,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func pasteRecent(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? UUID else { return }
-        let items = environment.hudViewModel.items
-        guard let item = items.first(where: { $0.id == id }) else { return }
+        guard let id = sender.representedObject as? UUID,
+              let item = environment.store.fetchItem(id: id) else { return }
         Task { await environment.paster.paste(item) }
     }
 
@@ -322,32 +362,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openPreferences() {
-        // SwiftUI Settings { } 在 LSUIElement App 里需要把 activation policy 提到 .regular
-        // 才能正常弹窗。弹完之后保持 .regular 直到所有普通窗口关掉后自动回 .accessory。
         ActivationPolicyCoordinator.shared.promoteToRegular()
 
-        // Wait for activation policy transition to complete before sending the action!
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             if #available(macOS 14, *) {
                 NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             } else {
                 NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
             }
-            
-            // 兜底:asyncAfter 强制找到 Settings 窗口并 makeKeyAndOrderFront
+
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                var found = false
                 for window in NSApp.windows {
                     let title = window.title.lowercased()
                     if title.contains("settings") || title.contains("preferences") || title.contains("pasteclone") {
                         window.makeKeyAndOrderFront(nil)
                         window.center()
                         NSApp.activate(ignoringOtherApps: true)
-                        found = true
                     }
-                }
-                if !found {
-                    NSLog("[PasteClone] No settings window found after sendAction")
                 }
             }
         }

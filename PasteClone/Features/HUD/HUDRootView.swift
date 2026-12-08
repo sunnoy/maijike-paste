@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct HUDRootView: View {
     @Bindable var viewModel: HUDViewModel
@@ -14,23 +15,28 @@ struct HUDRootView: View {
                 HUDResizeHandle(onResize: { newHeight in
                     onResize?(newHeight)
                 })
-                    .frame(height: 6)
+                .frame(height: 6)
+
                 HUDTopBar(viewModel: viewModel)
                     .frame(height: 38)
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, viewModel.isSearching ? 4 : 10)
+
+                if viewModel.isSearching && !viewModel.smartSearchHints.isEmpty {
+                    SmartSearchHintsBar(viewModel: viewModel)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
 
                 if viewModel.isPreviewing, let item = viewModel.selectedItem {
-                    PreviewRenderer(item: item, mode: .full)
+                    PreviewRenderer(item: item, mode: .full, store: viewModel.store)
                         .padding(.horizontal, 18)
                         .padding(.bottom, 18)
                 } else if viewModel.items.isEmpty {
                     emptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    // 卡片墙走 AppKit NSCollectionView + Diffable Data Source。
-                    // SwiftUI 只承担 cell 内部内容渲染,列表容器、复用、选中态、滚动全在 AppKit。
                     HUDCollectionRepresentable(
                         viewModel: viewModel,
                         onCommit: onCommit,
@@ -52,6 +58,66 @@ struct HUDRootView: View {
                 .padding(.trailing, 8)
             #endif
         }
+        .sheet(item: editingItemBinding) { item in
+            ItemEditSheet(
+                item: item,
+                onSave: { plainText, webURLString in
+                    viewModel.endEdit(plainText: plainText, webURLString: webURLString)
+                },
+                onCancel: {
+                    viewModel.cancelEdit()
+                }
+            )
+        }
+        .sheet(isPresented: $viewModel.isCreatingSnippet) {
+            QuickCreateSnippetSheet(
+                activePinboardName: singleActivePinboardName,
+                onCreate: { title, text in
+                    viewModel.createNewTextItem(text, title: title)
+                    viewModel.isCreatingSnippet = false
+                },
+                onCancel: {
+                    viewModel.isCreatingSnippet = false
+                }
+            )
+        }
+        .sheet(isPresented: $viewModel.isCreatingPinboard) {
+            QuickCreatePinboardSheet(
+                onCreate: { name, colorToken, isPrivate in
+                    viewModel.createNewPinboard(
+                        name: name,
+                        symbolName: isPrivate ? "lock" : "pin",
+                        colorToken: colorToken,
+                        isPrivate: isPrivate
+                    )
+                    viewModel.isCreatingPinboard = false
+                },
+                onCancel: {
+                    viewModel.isCreatingPinboard = false
+                }
+            )
+        }
+    }
+
+    private var editingItemBinding: Binding<ClipboardItem?> {
+        Binding(
+            get: {
+                guard let id = viewModel.editingItemID else { return nil }
+                return viewModel.items.first(where: { $0.id == id })
+                    ?? viewModel.store.fetchItem(id: id)
+            },
+            set: { newValue in
+                if newValue == nil {
+                    viewModel.editingItemID = nil
+                }
+            }
+        )
+    }
+
+    private var singleActivePinboardName: String? {
+        guard viewModel.query.pinboardIDs.count == 1,
+              let id = viewModel.query.pinboardIDs.first else { return nil }
+        return viewModel.pinboards.first(where: { $0.id == id })?.name
     }
 
     private var emptyState: some View {
@@ -64,36 +130,31 @@ struct HUDRootView: View {
                  : "No clips yet — copy something to start.")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-            // 搜索无结果时显示拼写建议
-            if viewModel.isSearching && !viewModel.query.text.isEmpty {
-                let suggestions = VocabularySuggester.shared.suggestions(for: viewModel.query.text, limit: 4)
-                if !suggestions.isEmpty {
-                    HStack(spacing: 6) {
-                        Text("Did you mean:")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        ForEach(suggestions, id: \.self) { word in
-                            Button(word) {
-                                viewModel.setSearchText(word)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+
+            let suggestions = viewModel.searchSuggestions
+            if !suggestions.isEmpty {
+                HStack(spacing: 6) {
+                    Text("Did you mean:")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    ForEach(suggestions, id: \.self) { word in
+                        Button(word) {
+                            viewModel.setSearchText(word)
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .padding(.top, 6)
                 }
+                .padding(.top, 6)
             }
         }
-        .frame(width: 320, height: 260)
+        .frame(width: 340, height: 260)
     }
 
     private func handleItemAction(_ action: ItemAction, on item: ClipboardItem) {
         switch action {
-        case .paste:
-            viewModel.jumpToIndex(viewModel.items.firstIndex(where: { $0.id == item.id }) ?? 0)
-            onCommit()
-        case .pasteToFrontmostApp:
-            viewModel.jumpToIndex(viewModel.items.firstIndex(where: { $0.id == item.id }) ?? 0)
+        case .paste, .pasteToFrontmostApp:
+            viewModel.jumpToIndex(viewModel.indexOfItem(id: item.id) ?? 0)
             onCommit()
         case .pasteAsPlainText:
             NotificationCenter.default.post(name: Notification.Name("PasteClone.pasteAsPlain"), object: item.id)
@@ -102,20 +163,21 @@ struct HUDRootView: View {
         case .copyAsPlainText:
             NotificationCenter.default.post(name: Notification.Name("PasteClone.copyAsPlain"), object: item.id)
         case .pin(let board):
-            viewModel.pin(item, to: board)
+            viewModel.pin(itemIDs: [item.id], to: board.id)
         case .unpin:
-            viewModel.pin(item, to: nil)
+            viewModel.pin(itemIDs: [item.id], to: nil)
         case .edit:
             viewModel.editingItemID = item.id
         case .rename:
-            viewModel.renamingItemID = item.id
+            viewModel.beginRename(id: item.id)
         case .duplicate:
-            viewModel.createNewTextItem(item.plainText ?? item.preview)
+            viewModel.createNewTextItem(item.plainText ?? item.preview, title: item.title)
         case .delete:
             viewModel.deleteAndRemember(item)
         case .share:
             NotificationCenter.default.post(name: Notification.Name("PasteClone.shareItem"), object: item.id)
         case .preview:
+            viewModel.revealPrivacy(for: item.id)
             viewModel.isPreviewing = true
         case .open, .openIn:
             if let urlString = item.webURLString, let url = URL(string: urlString) {
@@ -124,7 +186,6 @@ struct HUDRootView: View {
                 NSWorkspace.shared.open(fileURL)
             }
         case .openWith:
-            // 弹 NSOpenPanel 让用户选 .app
             let urlsToOpen: [URL]
             if let urlString = item.webURLString, let url = URL(string: urlString) {
                 urlsToOpen = [url]
@@ -150,23 +211,19 @@ struct HUDRootView: View {
         }
     }
 
-    /// 拖拽 ClipboardItem 时的负载：内部用 `pasteclone-id:<UUID>` 编码 item.id，
-    /// 落点（Pinboard chip）通过 id 反查 → 100% 准确。
-    /// 拖到外部 App 时这串也会出现，但通常用户不会把 chip 当外部目标拖。
-    /// 如果以后要拖到外部 App，可以改用 NSItemProvider 注册多 representation。
-    private func itemProvider(for item: ClipboardItem) -> String {
-        return "pasteclone-id:\(item.id.uuidString)"
-    }
-
-    /// 解析 item.fileBookmarks 拿到第一个可用的 URL
     private func firstResolvedFileURL(for item: ClipboardItem) -> URL? {
         BookmarkResolver.resolve(item.fileBookmarks).first
     }
 }
 
+// MARK: - Top Bar
+
 private struct HUDTopBar: View {
     @Bindable var viewModel: HUDViewModel
     @FocusState private var searchFocused: Bool
+    @State private var dropHighlightedPinboardID: UUID?
+    @State private var draggingPinboardID: UUID?
+    @State private var dragCleanupTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -200,7 +257,7 @@ private struct HUDTopBar: View {
             viewModel.selectPinboard(nil)
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "clock")
+                Image(systemName: viewModel.query.pinboardIDs.count > 1 ? "pin.fill" : "clock")
                     .font(.system(size: 11, weight: .medium))
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
@@ -215,11 +272,15 @@ private struct HUDTopBar: View {
     }
 
     private var currentListName: String {
-        if let id = viewModel.query.pinboardID,
+        let selectedIDs = viewModel.query.pinboardIDs
+        if selectedIDs.isEmpty {
+            return "Clipboard History"
+        }
+        if selectedIDs.count == 1, let id = selectedIDs.first,
            let board = viewModel.pinboards.first(where: { $0.id == id }) {
             return board.name
         }
-        return "Clipboard History"
+        return "\(selectedIDs.count) Pinboards"
     }
 
     private var searchButton: some View {
@@ -247,7 +308,7 @@ private struct HUDTopBar: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-            TextField("Search", text: Binding(
+            TextField("Search (type:image, date:today, pin:name, is:fav)", text: Binding(
                 get: { viewModel.query.text },
                 set: { viewModel.setSearchText($0) }
             ))
@@ -294,56 +355,107 @@ private struct HUDTopBar: View {
     }
 
     private var pinboardChips: some View {
-        HStack(spacing: 16) {
-            ForEach(viewModel.pinboards) { board in
-                chip(
-                    label: board.name,
-                    color: pinboardColor(for: board),
-                    id: board.id
-                )
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                ForEach(viewModel.pinboards) { board in
+                    chip(for: board)
+                }
             }
+            .padding(.horizontal, 4)
         }
-        .frame(height: 24)
+        .frame(maxWidth: 520, maxHeight: 30)
     }
 
-    private func chip(label: String, color: Color?, id: UUID?) -> some View {
-        let selected = viewModel.query.pinboardID == id
+    private func chip(for board: Pinboard) -> some View {
+        let selected = viewModel.query.pinboardIDs.contains(board.id)
+        let isDropTarget = dropHighlightedPinboardID == board.id
+        let color = pinboardColor(for: board)
+
         return Button {
-            viewModel.selectPinboard(id)
+            let additive = NSEvent.modifierFlags.contains(.command)
+            viewModel.selectPinboard(board.id, additive: additive)
         } label: {
             HStack(spacing: 5) {
-                if let color {
-                    Circle()
-                        .fill(color)
-                        .frame(width: 10, height: 10)
+                Circle()
+                    .fill(color)
+                    .frame(width: 9, height: 9)
+                Text(board.name)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? Color.primary.opacity(0.92) : Color.primary.opacity(0.68))
+                if board.isPrivate {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
-                Text(label)
-                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Color.primary.opacity(0.84) : Color.primary.opacity(0.68))
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(
+                        isDropTarget
+                        ? Color.accentColor.opacity(0.24)
+                        : (selected ? Color.primary.opacity(0.11) : Color.clear)
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isDropTarget ? Color.accentColor : Color.clear, lineWidth: 1.5)
+            )
             .frame(height: 28)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .dropDestination(for: String.self) { droppedTexts, _ in
-            // 解析 pasteclone-id:<UUID> → 通过 id 精确反查 item
-            guard let id else { return false }
-            let target = viewModel.pinboards.first(where: { $0.id == id })
-            let prefix = "pasteclone-id:"
-            var changed = false
-            for raw in droppedTexts where raw.hasPrefix(prefix) {
-                let uuidStr = String(raw.dropFirst(prefix.count))
-                guard let uuid = UUID(uuidString: uuidStr),
-                      let item = viewModel.items.first(where: { $0.id == uuid }) else { continue }
-                viewModel.pin(item, to: target)
-                changed = true
+        .help("Click to filter • ⌘-Click to combine • Drag items here to pin")
+        .onDrag {
+            dragCleanupTask?.cancel()
+            draggingPinboardID = board.id
+            dragCleanupTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(200))
+                while !Task.isCancelled && draggingPinboardID != nil {
+                    if NSEvent.pressedMouseButtons == 0 {
+                        draggingPinboardID = nil
+                        viewModel.reloadPinboards()
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
             }
-            return changed
+            let provider = NSItemProvider()
+            let payload = Data(board.id.uuidString.utf8)
+            provider.registerDataRepresentation(
+                forTypeIdentifier: HUDCardPasteboardWriter.pinboardDragUTType.identifier,
+                visibility: .ownProcess
+            ) { completion in
+                completion(payload, nil)
+                return nil
+            }
+            return provider
         }
+        .onDrop(
+            of: [HUDCardPasteboardWriter.internalItemUTType, HUDCardPasteboardWriter.pinboardDragUTType],
+            delegate: PinboardChipDropDelegate(
+                targetBoard: board,
+                viewModel: viewModel,
+                draggingPinboardID: $draggingPinboardID,
+                dropHighlightedPinboardID: $dropHighlightedPinboardID,
+                dragCleanupTask: $dragCleanupTask
+            )
+        )
     }
 
     private var addButton: some View {
-        Button {
-            viewModel.createNewPinboard()
+        Menu {
+            Button {
+                viewModel.isCreatingSnippet = true
+            } label: {
+                Label("New Snippet (⌘N)", systemImage: "doc.text")
+            }
+            Button {
+                viewModel.isCreatingPinboard = true
+            } label: {
+                Label("New Pinboard (⇧⌘N)", systemImage: "pin")
+            }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 18, weight: .regular))
@@ -351,14 +463,16 @@ private struct HUDTopBar: View {
                 .foregroundStyle(.primary.opacity(0.72))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help("New Pinboard")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("New Snippet (⌘N) or Pinboard (⇧⌘N)")
     }
 
     private var menuButton: some View {
         Menu {
-            Button("New Note") { viewModel.createNewTextItem() }
-            Button("New Pinboard") { viewModel.createNewPinboard() }
+            Button("New Snippet (⌘N)") { viewModel.isCreatingSnippet = true }
+            Button("New Pinboard (⇧⌘N)") { viewModel.isCreatingPinboard = true }
             Divider()
             Button("Settings…") { openSettings() }
             Button("About PasteClone") {
@@ -388,6 +502,21 @@ private struct HUDTopBar: View {
     }
 
     private func pinboardColor(for board: Pinboard) -> Color {
+        if let token = board.colorToken?.lowercased() {
+            switch token {
+            case "gray": return Color(nsColor: .systemGray)
+            case "green": return Color(nsColor: .systemGreen)
+            case "red": return Color(nsColor: .systemRed)
+            case "blue": return Color(nsColor: .systemBlue)
+            case "orange": return Color(nsColor: .systemOrange)
+            case "purple": return Color(nsColor: .systemPurple)
+            case "pink": return Color(nsColor: .systemPink)
+            case "yellow": return Color(nsColor: .systemYellow)
+            case "mint": return Color(nsColor: .systemMint)
+            case "teal": return Color(nsColor: .systemTeal)
+            default: break
+            }
+        }
         switch board.name {
         case "mima": return Color(nsColor: .systemGray)
         case "暂存": return Color(nsColor: .systemGreen)
@@ -402,11 +531,311 @@ private struct HUDTopBar: View {
     }
 }
 
+// MARK: - Pinboard Drop Delegate (Card-to-Pinboard & Chip Reorder)
+
+private struct PinboardChipDropDelegate: DropDelegate {
+    let targetBoard: Pinboard
+    let viewModel: HUDViewModel
+    @Binding var draggingPinboardID: UUID?
+    @Binding var dropHighlightedPinboardID: UUID?
+    @Binding var dragCleanupTask: Task<Void, Never>?
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [
+            HUDCardPasteboardWriter.internalItemUTType,
+            HUDCardPasteboardWriter.pinboardDragUTType,
+        ])
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if info.hasItemsConforming(to: [HUDCardPasteboardWriter.pinboardDragUTType]) {
+            return DropProposal(operation: .move)
+        }
+        if info.hasItemsConforming(to: [HUDCardPasteboardWriter.internalItemUTType]) {
+            return DropProposal(operation: .copy)
+        }
+        return nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        if info.hasItemsConforming(to: [HUDCardPasteboardWriter.pinboardDragUTType]) {
+            guard let sourceID = draggingPinboardID, sourceID != targetBoard.id else { return }
+            reorderInPlace(sourceID: sourceID, targetID: targetBoard.id, persist: false)
+            return
+        }
+        if info.hasItemsConforming(to: [HUDCardPasteboardWriter.internalItemUTType]) {
+            dropHighlightedPinboardID = targetBoard.id
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropHighlightedPinboardID == targetBoard.id {
+            dropHighlightedPinboardID = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dropHighlightedPinboardID = nil
+
+        if info.hasItemsConforming(to: [HUDCardPasteboardWriter.pinboardDragUTType]) {
+            dragCleanupTask?.cancel()
+            dragCleanupTask = nil
+            let providers = info.itemProviders(for: [HUDCardPasteboardWriter.pinboardDragUTType])
+            if let sourceID = draggingPinboardID {
+                reorderInPlace(sourceID: sourceID, targetID: targetBoard.id, persist: true)
+                draggingPinboardID = nil
+                return true
+            }
+            if let provider = providers.first {
+                provider.loadDataRepresentation(forTypeIdentifier: HUDCardPasteboardWriter.pinboardDragUTType.identifier) { data, _ in
+                    guard let data, let sourceID = HUDCardPasteboardWriter.decodeItemID(from: data) else { return }
+                    Task { @MainActor in
+                        reorderInPlace(sourceID: sourceID, targetID: targetBoard.id, persist: true)
+                        draggingPinboardID = nil
+                    }
+                }
+                return true
+            }
+            draggingPinboardID = nil
+            return false
+        }
+
+        let providers = info.itemProviders(for: [HUDCardPasteboardWriter.internalItemUTType])
+        guard !providers.isEmpty else { return false }
+
+        let targetID = targetBoard.id
+        let itemTypeID = HUDCardPasteboardWriter.internalItemUTType.identifier
+        for provider in providers {
+            provider.loadDataRepresentation(forTypeIdentifier: itemTypeID) { data, _ in
+                guard let data, let itemID = HUDCardPasteboardWriter.decodeItemID(from: data) else { return }
+                Task { @MainActor in
+                    viewModel.pin(itemIDs: [itemID], to: targetID)
+                }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private func reorderInPlace(sourceID: UUID, targetID: UUID, persist: Bool) {
+        var boards = viewModel.pinboards
+        guard let fromIdx = boards.firstIndex(where: { $0.id == sourceID }),
+              let toIdx = boards.firstIndex(where: { $0.id == targetID }),
+              fromIdx != toIdx else {
+            if persist {
+                viewModel.reorderPinboards(orderedIDs: boards.map(\.id))
+            }
+            return
+        }
+        let moved = boards.remove(at: fromIdx)
+        boards.insert(moved, at: toIdx)
+        viewModel.pinboards = boards
+        if persist {
+            viewModel.reorderPinboards(orderedIDs: boards.map(\.id))
+        }
+    }
+}
+
+// MARK: - Smart Search Hints Bar
+
+private struct SmartSearchHintsBar: View {
+    @Bindable var viewModel: HUDViewModel
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(viewModel.smartSearchHints) { hint in
+                    Button {
+                        viewModel.applySearchHint(hint)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: hint.symbol)
+                                .font(.system(size: 10, weight: .medium))
+                            Text(hint.token)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .foregroundStyle(.primary.opacity(0.82))
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Filter: \(hint.label)")
+                }
+            }
+        }
+        .frame(height: 24)
+    }
+}
+
+// MARK: - Quick Create Sheets
+
+private struct QuickCreateSnippetSheet: View {
+    let activePinboardName: String?
+    let onCreate: (_ title: String?, _ text: String) -> Void
+    let onCancel: () -> Void
+
+    @State private var title: String = ""
+    @State private var bodyText: String = ""
+    @FocusState private var editorFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("New Snippet", systemImage: "doc.text")
+                    .font(.headline)
+                Spacer()
+                if let activePinboardName {
+                    Text("Pin to \(activePinboardName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            TextField("Optional label / alias", text: $title)
+                .textFieldStyle(.roundedBorder)
+
+            TextEditor(text: $bodyText)
+                .font(.system(size: 13))
+                .focused($editorFocused)
+                .padding(6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                )
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { onCancel() }
+                    .keyboardShortcut(.escape, modifiers: [])
+                Button("Create") {
+                    onCreate(title, bodyText)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .disabled(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 440, height: 280)
+        .onAppear {
+            DispatchQueue.main.async { editorFocused = true }
+        }
+    }
+}
+
+private struct QuickCreatePinboardSheet: View {
+    let onCreate: (_ name: String, _ colorToken: String, _ isPrivate: Bool) -> Void
+    let onCancel: () -> Void
+
+    @State private var name: String = ""
+    @State private var colorToken: String = "blue"
+    @State private var isPrivate: Bool = false
+    @FocusState private var nameFocused: Bool
+
+    private let colorChoices: [(token: String, color: Color)] = [
+        ("gray", Color(nsColor: .systemGray)),
+        ("green", Color(nsColor: .systemGreen)),
+        ("red", Color(nsColor: .systemRed)),
+        ("blue", Color(nsColor: .systemBlue)),
+        ("orange", Color(nsColor: .systemOrange)),
+        ("purple", Color(nsColor: .systemPurple)),
+        ("pink", Color(nsColor: .systemPink)),
+        ("teal", Color(nsColor: .systemTeal)),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("New Pinboard", systemImage: "pin")
+                .font(.headline)
+
+            TextField("Pinboard name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .onSubmit {
+                    if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        onCreate(name, colorToken, isPrivate)
+                    }
+                }
+
+            HStack(spacing: 10) {
+                Text("Color")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                ForEach(colorChoices, id: \.token) { choice in
+                    Button {
+                        colorToken = choice.token
+                    } label: {
+                        Circle()
+                            .fill(choice.color)
+                            .frame(width: 18, height: 18)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary, lineWidth: colorToken == choice.token ? 2 : 0)
+                                    .padding(-2)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Toggle("Private Pinboard (blur preview)", isOn: $isPrivate)
+                .toggleStyle(.switch)
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { onCancel() }
+                    .keyboardShortcut(.escape, modifiers: [])
+                Button("Create") {
+                    onCreate(name, colorToken, isPrivate)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 380)
+        .onAppear {
+            DispatchQueue.main.async { nameFocused = true }
+        }
+    }
+}
+
+// MARK: - Search Filter Panel
+
 private struct SearchFilterPanel: View {
     @Bindable var viewModel: HUDViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if !viewModel.pinboards.isEmpty {
+                filterSection("Pinboards (multi-select)") {
+                    FlowLayout(spacing: 8) {
+                        filterPill(
+                            label: "All History",
+                            symbol: "clock",
+                            isSelected: viewModel.query.pinboardIDs.isEmpty
+                        ) {
+                            viewModel.selectPinboard(nil)
+                        }
+                        ForEach(viewModel.pinboards) { board in
+                            filterPill(
+                                label: board.name,
+                                symbol: board.isPrivate ? "lock.fill" : board.symbolName,
+                                isSelected: viewModel.query.pinboardIDs.contains(board.id)
+                            ) {
+                                viewModel.selectPinboard(board.id, additive: true)
+                            }
+                        }
+                    }
+                }
+            }
+
             filterSection("Content") {
                 FlowLayout(spacing: 8) {
                     ForEach(ClipboardKind.allCases, id: \.self) { kind in

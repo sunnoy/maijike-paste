@@ -1,4 +1,3 @@
-import SwiftData
 import SwiftUI
 
 @main
@@ -24,7 +23,6 @@ private struct SettingsRoot: View {
         if let env = appDelegate.environment {
             PreferencesScene(
                 excludes: env.excludes,
-                sync: env.sync,
                 privacy: env.privacy,
                 watcher: env.watcher,
                 environment: env

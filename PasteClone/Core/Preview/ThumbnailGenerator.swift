@@ -103,6 +103,10 @@ enum ThumbnailGenerator {
         guard let cg = cgImage(from: data) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
+
+    static func clearCache() {
+        imageCache.removeAllObjects()
+    }
 }
 
 /// NSCache 要求引用类型,CGImage 是 Core Foundation 引用类型但 NSCache 不直接吃,所以包一层。

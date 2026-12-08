@@ -1,6 +1,5 @@
 import AppIntents
 import Foundation
-import SwiftData
 
 /// Mirrors Paste's `ItemIntentType` (`text` / `link`).
 enum ClipboardItemIntentKind: String, AppEnum {
@@ -34,17 +33,14 @@ struct ListIntentQuery: EntityQuery {
     }
 
     private func all() async throws -> [ListIntentEntity] {
-        await MainActor.run {
-            let ctx = ModelContext(SharedModelContainer.shared)
-            let boards = (try? ctx.fetch(FetchDescriptor<Pinboard>())) ?? []
-            var entities: [ListIntentEntity] = [
-                ListIntentEntity(id: "sharedPasteboardHistory", name: "Clipboard History")
-            ]
-            for board in boards {
-                entities.append(ListIntentEntity(id: board.id.uuidString, name: board.name))
-            }
-            return entities
+        let boards = LocalStore.shared.fetchPinboards()
+        var entities: [ListIntentEntity] = [
+            ListIntentEntity(id: "sharedPasteboardHistory", name: "Clipboard History")
+        ]
+        for board in boards {
+            entities.append(ListIntentEntity(id: board.id.uuidString, name: board.name))
         }
+        return entities
     }
 }
 
@@ -59,26 +55,17 @@ struct CreateClipboardItemIntent: AppIntent {
     @Parameter(title: "Pinboard") var pinboard: ListIntentEntity?
 
     func perform() async throws -> some IntentResult {
-        await MainActor.run {
-            let ctx = ModelContext(SharedModelContainer.shared)
-            let board: Pinboard? = pinboard.flatMap { ent -> Pinboard? in
-                guard let uuid = UUID(uuidString: ent.id) else { return nil }
-                let desc = FetchDescriptor<Pinboard>(predicate: #Predicate { $0.id == uuid })
-                return try? ctx.fetch(desc).first
-            }
-            let kinds: Set<ClipboardKind> = kind == .link ? [.link, .text] : [.text]
-            let item = ClipboardItem(
-                kinds: kinds,
-                preview: String(content.prefix(400)),
-                plainText: content,
-                webURLString: kind == .link ? content : nil,
-                contentHash: "intent-\(UUID().uuidString)",
-                pinboard: board
-            )
-            ctx.insert(item)
-            try? ctx.save()
-            SearchIndex.shared.upsert(item: item)
-        }
+        let boardID: UUID? = pinboard.flatMap { UUID(uuidString: $0.id) }
+        let kinds: Set<ClipboardKind> = kind == .link ? [.link, .text] : [.text]
+        let item = ClipboardItem(
+            kinds: kinds,
+            preview: String(content.prefix(400)),
+            plainText: content,
+            webURLString: kind == .link ? content : nil,
+            contentHash: "intent-\(UUID().uuidString)",
+            pinboardID: boardID
+        )
+        _ = try LocalStore.shared.insertItem(item)
         return .result()
     }
 }
@@ -88,13 +75,8 @@ struct CreatePinboardIntent: AppIntent {
     @Parameter(title: "Name") var name: String
 
     func perform() async throws -> some IntentResult & ReturnsValue<ListIntentEntity> {
-        let entity: ListIntentEntity = await MainActor.run {
-            let ctx = ModelContext(SharedModelContainer.shared)
-            let board = Pinboard(name: name, sortOrder: 99, symbolName: "pin")
-            ctx.insert(board)
-            try? ctx.save()
-            return ListIntentEntity(id: board.id.uuidString, name: board.name)
-        }
+        let board = try LocalStore.shared.createPinboard(name: name, symbolName: "pin")
+        let entity = ListIntentEntity(id: board.id.uuidString, name: board.name)
         return .result(value: entity)
     }
 }
@@ -104,15 +86,12 @@ struct GetItemAtIndexIntent: AppIntent {
     @Parameter(title: "Index", default: 1) var index: Int
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let result: String = await MainActor.run {
-            let ctx = ModelContext(SharedModelContainer.shared)
-            var desc = FetchDescriptor<ClipboardItem>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
-            desc.fetchLimit = max(index, 1)
-            let items = (try? ctx.fetch(desc)) ?? []
-            guard items.indices.contains(index - 1) else { return "" }
-            return items[index - 1].plainText ?? items[index - 1].preview
+        let items = LocalStore.shared.fetchItems(limit: max(index, 1))
+        guard index >= 1, items.indices.contains(index - 1) else {
+            return .result(value: "")
         }
-        return .result(value: result)
+        let target = items[index - 1]
+        return .result(value: target.plainText ?? target.preview)
     }
 }
 
@@ -120,14 +99,9 @@ struct GetLatestItemIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Latest Item"
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let result: String = await MainActor.run {
-            let ctx = ModelContext(SharedModelContainer.shared)
-            var desc = FetchDescriptor<ClipboardItem>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
-            desc.fetchLimit = 1
-            let items = (try? ctx.fetch(desc)) ?? []
-            return items.first?.plainText ?? items.first?.preview ?? ""
-        }
-        return .result(value: result)
+        let items = LocalStore.shared.fetchItems(limit: 1)
+        let value = items.first?.plainText ?? items.first?.preview ?? ""
+        return .result(value: value)
     }
 }
 

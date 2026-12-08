@@ -1,10 +1,8 @@
 import KeyboardShortcuts
 import ServiceManagement
-import SwiftData
 import SwiftUI
 
-/// Full 8-step macOS onboarding mirroring Paste 6.5.2's `onboarding.macos.*` +
-/// `onboarding.content.welcome-aboard.*` flow.
+/// 7-step local macOS onboarding flow.
 struct OnboardingScene: View {
     @Environment(\.dismiss) private var dismiss
     @State private var step: OnboardingStep = .introduction
@@ -55,8 +53,6 @@ struct OnboardingScene: View {
             IntroductionStep()
         case .clipboardHistory:
             ClipboardHistoryStep()
-        case .iCloudSync:
-            ICloudSyncStep()
         case .activationShortcut:
             ActivationShortcutStep()
         case .runInBackground:
@@ -99,7 +95,6 @@ struct OnboardingScene: View {
 enum OnboardingStep: CaseIterable {
     case introduction
     case clipboardHistory
-    case iCloudSync
     case activationShortcut
     case runInBackground
     case pasteboardAccess
@@ -192,23 +187,6 @@ private struct ClipboardHistoryStep: View {
     }
 }
 
-private struct ICloudSyncStep: View {
-    @AppStorage("syncEnabled") private var syncEnabled: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("iCloud sync")
-                .font(.title.weight(.semibold))
-            Text("Securely sync your data across all devices.")
-                .foregroundStyle(.secondary)
-            Form {
-                Toggle("Enable iCloud sync", isOn: $syncEnabled)
-            }
-            .formStyle(.grouped)
-        }
-    }
-}
-
 private struct ActivationShortcutStep: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -273,7 +251,7 @@ private struct PasteboardAccessStep: View {
                 .foregroundStyle(.green)
             Text("Allow Pasteboard Access")
                 .font(.title.weight(.semibold))
-            Text("PasteClone needs access to your clipboard to save what you copy and keep everything in sync automatically.")
+            Text("PasteClone needs access to your clipboard to save what you copy locally.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 460)
@@ -333,8 +311,9 @@ private struct WelcomeAboardStep: View {
     static func seedWelcomeLinksIfNeeded() {
         let key = "onboarding.seededWelcomeLinks"
         guard !UserDefaults.standard.bool(forKey: key) else { return }
-        let ctx = ModelContext(SharedModelContainer.shared)
-        let boards = (try? ctx.fetch(FetchDescriptor<Pinboard>())) ?? []
+        let store = LocalStore.shared
+        store.seedIfNeeded()
+        let boards = store.fetchPinboards()
         let target = boards.first { $0.name == "常用" } ?? boards.first
         for (title, url) in [
             ("Getting Started", "https://pasteapp.io/help/getting-started"),
@@ -347,11 +326,10 @@ private struct WelcomeAboardStep: View {
                 plainText: url,
                 webURLString: url,
                 contentHash: "seed-\(url)",
-                pinboard: target
+                pinboardID: target?.id
             )
-            ctx.insert(item)
+            _ = try? store.insertItem(item)
         }
-        try? ctx.save()
         UserDefaults.standard.set(true, forKey: key)
     }
 }
@@ -361,7 +339,7 @@ private struct WelcomeAboardStep: View {
 enum OnboardingState {
     private static let key = "onboarding.completedVersion"
 
-    /// Compare only major.minor so patch bumps (bug fixes) do not re-trigger the 8-step wizard.
+    /// Compare only major.minor so patch bumps (bug fixes) do not re-trigger the 7-step wizard.
     static func shouldRun() -> Bool {
         guard let completed = UserDefaults.standard.string(forKey: key), !completed.isEmpty else {
             return true
@@ -449,17 +427,13 @@ struct WhatsNewScene: View {
     }
 
     private static let notes = """
-• Paste Stack with ⇧⌘C
-• Pause / Pause for X
-• org.nspasteboard.com protocol support
-• OCR text inside images (Vision)
-• Per-app dominant color tinting calibrated from real Paste data
-• Live store-change driven HUD refresh
-• Full per-item context menu (Pin / Edit / Rename / Duplicate / Share / Reveal)
-• Restructured Settings with Paste-parity panels
-• Dual-container iCloud schema via CKSyncEngine
-• Real shared pinboards via CKShare
-• FTS5 search with vocabulary-based spell suggestions
-• 8-step macOS onboarding
+• Pure-local SQLite WAL + FTS5 + Content-Addressed Storage engine (zero iCloud / CloudKit overhead)
+• Paste Stack 2.0 floating frosted panel with FIFO/LIFO switching, drag reorder, Paste All (⌃⌥⌘V) & Undo
+• Zero-latency HUD summon & adaptive power-saving clipboard watcher (suspends on screen sleep/lock)
+• Native drag-out to apps, drag-to-pinboard archiving, and drag-to-reorder Pinboards
+• Inline card rename (⌘R), pre-paste text/URL editing (⌘E), and quick-create (+)
+• Multi-pinboard Power Search with smart filter hints and keyword context highlighting
+• Private Pinboards (blurred card previews) & one-click Reset Local Data
+• Refined Paste 6.6/7.0 card visuals & 7-step local onboarding
 """
 }

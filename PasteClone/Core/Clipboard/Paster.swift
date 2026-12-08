@@ -3,111 +3,136 @@ import ApplicationServices
 import Foundation
 import os
 
-/// Snapshot of everything needed to write a clip to the pasteboard.
-/// Captured up-front so paste still works after HUD dismiss / SwiftData refresh.
-struct PastePayload: Sendable {
-    let id: UUID
-    let preview: String
-    let plainText: String?
-    let rtfData: Data?
-    let htmlData: Data?
-    let imageFullData: Data?
-    let imageData: Data?
-    let rawPasteboardItems: Data?
-    let fileBookmarks: [Data]
-    let webURLString: String?
-
-    @MainActor
-    init(_ item: ClipboardItem) {
-        self.id = item.id
-        self.preview = item.preview
-        self.plainText = item.plainText
-        self.rtfData = item.rtfData
-        self.htmlData = item.htmlData
-        self.imageFullData = item.imageFullData
-        self.imageData = item.imageData
-        self.rawPasteboardItems = item.rawPasteboardItems
-        self.fileBookmarks = item.fileBookmarks
-        self.webURLString = item.webURLString
-    }
-}
-
 @MainActor
 final class Paster {
     private weak var watcher: ClipboardWatcher?
     private weak var interceptor: CommandVInterceptor?
+    private let store: LocalStore
     private let pasteboard: NSPasteboard
     private let log = Logger(subsystem: "com.research.pasteclone", category: "Paster")
-    /// Serializes concurrent performPaste calls so rapid pastes don't clobber each other's
+
+    /// Serializes concurrent paste operations so rapid pastes don't clobber each other's
     /// pasteboard backup or prematurely resume watcher/interceptor.
     private var pendingPasteTask: Task<Void, Never>?
-    /// Called after a successful paste so HUD/VM can bump lastUsedAt without holding a live model across awaits.
+
+    /// Retains active lazy providers until the pasteboard replaces/finishes them.
+    private var activeProviders: [PasteboardItemDataProvider] = []
+
+    /// Called after a paste completes so caller/store can bump `lastUsedAt`.
     var onDidPaste: ((UUID) -> Void)?
 
     init(
         watcher: ClipboardWatcher?,
         interceptor: CommandVInterceptor? = nil,
+        store: LocalStore = .shared,
         pasteboard: NSPasteboard = .general
     ) {
         self.watcher = watcher
         self.interceptor = interceptor
+        self.store = store
         self.pasteboard = pasteboard
     }
 
     func paste(_ item: ClipboardItem, asPlainText: Bool = false, into target: NSRunningApplication? = nil) async {
-        let settings = AppSettings.shared
-        let forcePlain = asPlainText || settings.alwaysPlainText
-        await performPaste(payload: PastePayload(item), asPlainText: forcePlain, into: target)
-    }
-
-    func paste(_ payload: PastePayload, asPlainText: Bool = false, into target: NSRunningApplication? = nil) async {
-        let settings = AppSettings.shared
-        let forcePlain = asPlainText || settings.alwaysPlainText
-        await performPaste(payload: payload, asPlainText: forcePlain, into: target)
-    }
-
-    func pasteSequence(_ items: [ClipboardItem], into target: NSRunningApplication? = nil) async {
-        let settings = AppSettings.shared
-        for item in items {
-            await performPaste(payload: PastePayload(item), asPlainText: settings.alwaysPlainText, into: target)
-            try? await Task.sleep(for: .milliseconds(80))
+        let forcePlain = asPlainText || AppSettings.shared.alwaysPlainText
+        let payload = PastePayload(item, blobs: store.blobs)
+        await enqueuePaste { [weak self] in
+            await self?.executePaste(payload: payload, asPlainText: forcePlain, into: target)
         }
     }
 
+    func paste(_ payload: PastePayload, asPlainText: Bool = false, into target: NSRunningApplication? = nil) async {
+        let forcePlain = asPlainText || AppSettings.shared.alwaysPlainText
+        await enqueuePaste { [weak self] in
+            await self?.executePaste(payload: payload, asPlainText: forcePlain, into: target)
+        }
+    }
+
+    func pasteSequence(_ items: [ClipboardItem], into target: NSRunningApplication? = nil) async {
+        let payloads = items.map { PastePayload($0, blobs: store.blobs) }
+        await pasteSequence(payloads, into: target)
+    }
+
     func pasteSequence(_ payloads: [PastePayload], into target: NSRunningApplication? = nil) async {
-        let settings = AppSettings.shared
-        for payload in payloads {
-            await performPaste(payload: payload, asPlainText: settings.alwaysPlainText, into: target)
-            try? await Task.sleep(for: .milliseconds(80))
+        guard !payloads.isEmpty else { return }
+        let forcePlain = AppSettings.shared.alwaysPlainText
+        await enqueuePaste { [weak self] in
+            await self?.executePasteSequence(payloads: payloads, asPlainText: forcePlain, into: target)
         }
     }
 
     func copy(_ item: ClipboardItem, asPlainText: Bool = false) {
+        let forcePlain = asPlainText || AppSettings.shared.alwaysPlainText
         watcher?.suspend()
-        writeToPasteboard(payload: PastePayload(item), asPlainText: asPlainText)
+        _ = writeToPasteboard(payload: PastePayload(item, blobs: store.blobs), asPlainText: forcePlain)
         watcher?.resume()
-        item.lastUsedAt = .now
-        try? item.modelContext?.save()
+        try? store.touchItem(id: item.id)
         AppSettings.shared.playCopySound()
     }
 
     func copySequence(_ items: [ClipboardItem], asPlainText: Bool = false) {
+        guard !items.isEmpty else { return }
+        let plain = asPlainText || AppSettings.shared.alwaysPlainText
         watcher?.suspend()
         pasteboard.clearContents()
-        let pasteboardItems = items.map { item -> NSPasteboardItem in
-            let pasteboardItem = NSPasteboardItem()
-            let text = item.plainText ?? item.preview
-            pasteboardItem.setString(text, forType: .string)
-            return pasteboardItem
+        var providers: [PasteboardItemDataProvider] = []
+        var pbItems: [NSPasteboardItem] = []
+        providers.reserveCapacity(items.count)
+        pbItems.reserveCapacity(items.count)
+
+        for item in items {
+            let payload = PastePayload(item, blobs: store.blobs)
+            let provider = PasteboardItemDataProvider(payload: payload, asPlainText: plain)
+            let pbItem = NSPasteboardItem()
+            pbItem.setDataProvider(provider, forTypes: provider.declaredTypes)
+            providers.append(provider)
+            pbItems.append(pbItem)
         }
-        pasteboard.writeObjects(pasteboardItems)
+        activeProviders = providers
+        pasteboard.writeObjects(pbItems)
         watcher?.resume()
+
         let now = Date.now
         for item in items {
-            item.lastUsedAt = now
+            try? store.touchItem(id: item.id, at: now)
         }
-        try? items.first?.modelContext?.save()
+        AppSettings.shared.playCopySound()
     }
+
+    @discardableResult
+    func writeToPasteboard(payload: PastePayload, asPlainText: Bool) -> [PasteboardItemDataProvider] {
+        pasteboard.clearContents()
+
+        if !asPlainText && !payload.fileBookmarks.isEmpty {
+            let urls = BookmarkResolver.resolve(payload.fileBookmarks)
+            if !urls.isEmpty {
+                var providers: [PasteboardItemDataProvider] = []
+                var pbItems: [NSPasteboardItem] = []
+                providers.reserveCapacity(urls.count)
+                pbItems.reserveCapacity(urls.count)
+
+                for url in urls {
+                    let provider = PasteboardItemDataProvider(payload: payload, asPlainText: false, fileURL: url)
+                    let pbItem = NSPasteboardItem()
+                    pbItem.setDataProvider(provider, forTypes: provider.declaredTypes)
+                    providers.append(provider)
+                    pbItems.append(pbItem)
+                }
+                activeProviders = providers
+                pasteboard.writeObjects(pbItems)
+                return providers
+            }
+        }
+
+        let provider = PasteboardItemDataProvider(payload: payload, asPlainText: asPlainText)
+        let pbItem = NSPasteboardItem()
+        pbItem.setDataProvider(provider, forTypes: provider.declaredTypes)
+        activeProviders = [provider]
+        pasteboard.writeObjects([pbItem])
+        return [provider]
+    }
+
+    // MARK: - Private Execution
 
     private func enqueuePaste(_ operation: @escaping @MainActor () async -> Void) async {
         let previous = pendingPasteTask
@@ -119,40 +144,34 @@ final class Paster {
         await task.value
     }
 
-    private func performPaste(payload: PastePayload, asPlainText: Bool, into target: NSRunningApplication?) async {
-        await enqueuePaste { [weak self] in
-            await self?.executePaste(payload: payload, asPlainText: asPlainText, into: target)
+    private func activateTargetIfNeeded(_ target: NSRunningApplication?) async {
+        guard let target, !target.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: target)
+        }
+        _ = target.activate(options: [.activateAllWindows])
+        let deadline = ContinuousClock.now + .milliseconds(400)
+        while ContinuousClock.now < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
         }
     }
 
     private func executePaste(payload: PastePayload, asPlainText: Bool, into target: NSRunningApplication?) async {
-        if let target, !target.isTerminated {
-            if #available(macOS 14.0, *) {
-                NSApp.yieldActivation(to: target)
-            }
-            _ = target.activate(options: [.activateAllWindows])
-            // 等到目标真正 frontmost，防止其它 app（终端/IDE）抢焦点
-            let deadline = ContinuousClock.now + .milliseconds(400)
-            while ContinuousClock.now < deadline {
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(20))
-            }
-        }
+        await activateTargetIfNeeded(target)
 
-        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
         let trusted = AXIsProcessTrusted()
-        let textLen = payload.plainText?.count ?? 0
-        let hasImage = (payload.imageFullData ?? payload.imageData) != nil
-        log.debug("performPaste start front=\(front, privacy: .public) target=\(target?.bundleIdentifier ?? "nil", privacy: .public) trusted=\(trusted, privacy: .public) plain=\(asPlainText, privacy: .public) textLen=\(textLen, privacy: .public) hasImage=\(hasImage, privacy: .public)")
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
+        log.debug("performPaste start front=\(front, privacy: .public) target=\(target?.bundleIdentifier ?? "nil", privacy: .public) trusted=\(trusted, privacy: .public) plain=\(asPlainText, privacy: .public)")
 
         if !trusted {
             log.error("Accessibility not trusted — ⌘V injection will fail")
         }
         if let target,
+           !target.isTerminated,
            NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
-            log.warning("Frontmost mismatch; forcing activate again")
             _ = target.activate(options: [.activateAllWindows])
             try? await Task.sleep(for: .milliseconds(80))
         }
@@ -168,92 +187,136 @@ final class Paster {
         try? await Task.sleep(for: .milliseconds(40))
 
         let destination = AppSettings.shared.pasteDestination
-        // Only back up the pasteboard when we will actually inject ⌘V and restore afterward.
         let shouldBackup = destination.sendsCommandV && trusted
         let backup = shouldBackup ? backupPasteboard() : nil
-        writeToPasteboard(payload: payload, asPlainText: asPlainText)
 
-        let typesCount = pasteboard.types?.count ?? 0
-        log.debug("wrote pb typesCount=\(typesCount, privacy: .public) destination=\(destination.rawValue, privacy: .public) sendsCommandV=\(destination.sendsCommandV, privacy: .public)")
+        let didComplete = await pasteSingleStep(
+            payload: payload,
+            asPlainText: asPlainText,
+            target: target,
+            destination: destination,
+            trusted: trusted
+        )
 
-        if destination.sendsCommandV {
-            guard trusted else {
-                // Leave the item on the clipboard so user can manually ⌘V; don't play success sound or overwrite.
-                AppSettings.shared.playErrorSound()
-                onDidPaste?(payload.id)
-                return
-            }
-
-            // ⌘V 直前再确认焦点
-            if let target, !target.isTerminated {
-                _ = target.activate(options: [.activateAllWindows])
-                try? await Task.sleep(for: .milliseconds(30))
-            }
-            if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier {
-                log.warning("Still frontmost before ⌘V — aborting injection into self")
-                AppSettings.shared.playErrorSound()
-                return
-            }
-            sendCommandV()
-            let frontAfter = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"
-            log.debug("⌘V posted; front=\(frontAfter, privacy: .public)")
-            AppSettings.shared.playPasteSound()
-            // 目标 app 读剪贴板不会改 changeCount；必须等够再 restore
-            try? await Task.sleep(for: .milliseconds(400))
-            if let backup { restorePasteboard(backup) }
+        if let backup {
+            restorePasteboard(backup)
             log.debug("pasteboard restored")
         }
 
-        onDidPaste?(payload.id)
+        if didComplete {
+            onDidPaste?(payload.id)
+        }
     }
 
-    private func writeToPasteboard(payload: PastePayload, asPlainText: Bool) {
-        pasteboard.clearContents()
-        if asPlainText {
-            pasteboard.setString(payload.plainText ?? payload.preview, forType: .string)
-            return
+    private func executePasteSequence(payloads: [PastePayload], asPlainText: Bool, into target: NSRunningApplication?) async {
+        await activateTargetIfNeeded(target)
+
+        let trusted = AXIsProcessTrusted()
+        if !trusted {
+            log.error("Accessibility not trusted — ⌘V sequence injection will fail")
         }
-        if let raw = payload.rawPasteboardItems {
-            let items = PasteboardReader.deserializeRawItems(raw)
-            if !items.isEmpty {
-                pasteboard.writeObjects(items)
-                return
+
+        watcher?.suspend()
+        interceptor?.pauseInterception()
+        defer {
+            interceptor?.resumeInterception()
+            watcher?.resume()
+        }
+
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(40))
+
+        let destination = AppSettings.shared.pasteDestination
+        let shouldBackup = destination.sendsCommandV && trusted
+        let backup = shouldBackup ? backupPasteboard() : nil
+
+        for (index, payload) in payloads.enumerated() {
+            let didComplete = await pasteSingleStep(
+                payload: payload,
+                asPlainText: asPlainText,
+                target: target,
+                destination: destination,
+                trusted: trusted
+            )
+            if didComplete {
+                onDidPaste?(payload.id)
+            }
+            if !destination.sendsCommandV || !trusted {
+                // Without active ⌘V injection, only leave the first item or stop after writing.
+                break
+            }
+            if !didComplete {
+                break
+            }
+            if index + 1 < payloads.count {
+                try? await Task.sleep(for: .milliseconds(80))
             }
         }
-        if let image = payload.imageFullData ?? payload.imageData,
-           let nsImage = NSImage(data: image) {
-            pasteboard.writeObjects([nsImage])
-        } else if !payload.fileBookmarks.isEmpty {
-            let urls = payload.fileBookmarks.compactMap { bookmark -> URL? in
-                var stale = false
-                return try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+
+        if let backup {
+            restorePasteboard(backup)
+            log.debug("pasteSequence pasteboard restored")
+        }
+    }
+
+    private func pasteSingleStep(
+        payload: PastePayload,
+        asPlainText: Bool,
+        target: NSRunningApplication?,
+        destination: AppSettings.PasteDestination,
+        trusted: Bool
+    ) async -> Bool {
+        let signal = PasteSignal()
+        let providers = writeToPasteboard(payload: payload, asPlainText: asPlainText)
+        for provider in providers {
+            provider.onDataProvided = { _ in
+                signal.signal()
             }
-            if !urls.isEmpty {
-                pasteboard.writeObjects(urls as [NSURL])
-            }
-        } else if let rtf = payload.rtfData {
-            let type: NSPasteboard.PasteboardType = PasteboardReader.isRTFDData(rtf) ? .rtfd : .rtf
-            pasteboard.setData(rtf, forType: type)
-            if let text = payload.plainText {
-                pasteboard.setString(text, forType: .string)
-            }
-        } else if let html = payload.htmlData {
-            pasteboard.setData(html, forType: .html)
-            if let text = payload.plainText {
-                pasteboard.setString(text, forType: .string)
-            }
-        } else if let url = payload.webURLString {
-            pasteboard.setString(url, forType: .URL)
-            pasteboard.setString(url, forType: .string)
-        } else if let text = payload.plainText {
-            pasteboard.setString(text, forType: .string)
-        } else {
-            pasteboard.setString(payload.preview, forType: .string)
+        }
+
+        guard destination.sendsCommandV else {
+            return true
+        }
+        guard trusted else {
+            AppSettings.shared.playErrorSound()
+            return true
+        }
+
+        if let target, !target.isTerminated {
+            _ = target.activate(options: [.activateAllWindows])
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier {
+            log.warning("Still frontmost before ⌘V — aborting injection into self")
+            AppSettings.shared.playErrorSound()
+            return false
+        }
+
+        sendCommandV()
+        AppSettings.shared.playPasteSound()
+
+        await waitForPasteConsumption(providers: providers, signal: signal)
+        return true
+    }
+
+    private func waitForPasteConsumption(
+        providers: [PasteboardItemDataProvider],
+        signal: PasteSignal
+    ) async {
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            signal.signal()
+        }
+        await signal.wait()
+        timeoutTask.cancel()
+
+        // Allow multi-type consumers (e.g. .rtf + .string) a 60ms settle window after first read.
+        if providers.contains(where: { !$0.providedTypes.isEmpty }) {
+            try? await Task.sleep(for: .milliseconds(60))
         }
     }
 
     private func sendCommandV() {
-        // 先试 hidSystemState（更接近真实键鼠），失败再试 combinedSessionState
         for state in [CGEventSourceStateID.hidSystemState, .combinedSessionState] {
             let src = CGEventSource(stateID: state)
             src?.localEventsSuppressionInterval = 0
@@ -290,6 +353,7 @@ final class Paster {
     }
 
     private func restorePasteboard(_ backup: PasteboardBackup) {
+        activeProviders.removeAll()
         pasteboard.clearContents()
         let items = backup.items.map { dict -> NSPasteboardItem in
             let item = NSPasteboardItem()
@@ -299,5 +363,40 @@ final class Paster {
             return item
         }
         pasteboard.writeObjects(items)
+    }
+}
+
+private final class PasteSignal: @unchecked Sendable {
+    private struct State {
+        var fired: Bool = false
+        var continuation: CheckedContinuation<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func signal() {
+        let continuation = state.withLock { s -> CheckedContinuation<Void, Never>? in
+            if s.fired { return nil }
+            s.fired = true
+            let cont = s.continuation
+            s.continuation = nil
+            return cont
+        }
+        continuation?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let shouldResumeImmediately = state.withLock { s -> Bool in
+                if s.fired {
+                    return true
+                }
+                s.continuation = continuation
+                return false
+            }
+            if shouldResumeImmediately {
+                continuation.resume()
+            }
+        }
     }
 }

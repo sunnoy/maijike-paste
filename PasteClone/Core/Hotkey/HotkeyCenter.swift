@@ -9,6 +9,7 @@ final class HotkeyCenter {
     private let stack: PasteStack
     private let pasteLatestPlain: () async -> Void
     private let toggleStack: () -> Void
+    var onPasteAllStack: () async -> Void
     private let cyclePinboard: (Bool) -> Void
 
     init(
@@ -17,6 +18,7 @@ final class HotkeyCenter {
         stack: PasteStack,
         pasteLatestPlain: @escaping () async -> Void,
         toggleStack: @escaping () -> Void,
+        pasteAllStack: @escaping () async -> Void = {},
         cyclePinboard: @escaping (Bool) -> Void
     ) {
         self.hud = hud
@@ -24,6 +26,7 @@ final class HotkeyCenter {
         self.stack = stack
         self.pasteLatestPlain = pasteLatestPlain
         self.toggleStack = toggleStack
+        self.onPasteAllStack = pasteAllStack
         self.cyclePinboard = cyclePinboard
     }
 
@@ -37,6 +40,12 @@ final class HotkeyCenter {
         }
         KeyboardShortcuts.onKeyDown(for: .pasteStack) { [toggleStack] in
             toggleStack()
+        }
+        KeyboardShortcuts.onKeyDown(for: .pasteAllStack) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.onPasteAllStack()
+            }
         }
         // nextPinboard (⌘→) and previousPinboard (⌘←) are handled locally inside
         // HUDWindowController when the HUD is active so system text navigation

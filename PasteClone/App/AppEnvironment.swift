@@ -2,43 +2,46 @@ import AppKit
 import Foundation
 import Observation
 import os
-import SwiftData
 
 @MainActor
 @Observable
 final class AppEnvironment {
     private let log = Logger(subsystem: "com.research.pasteclone", category: "AppEnvironment")
-    private var notificationObservers: [NSObjectProtocol] = []
+    private var notificationObservers: [any NSObjectProtocol] = []
 
-    let container: ModelContainer
-    let context: ModelContext
+    let store: LocalStore
     let excludes: ExcludeRuleStore
     let privacy: PrivacySettings
     let watcher: ClipboardWatcher
     let paster: Paster
     let hud: HUDWindowController
     let hotkeys: HotkeyCenter
-    let sync: SyncCoordinator
-    let sharing: PinboardSharingCoordinator
     let stack: PasteStack
     let stackInterceptor: CommandVInterceptor
-    let storeChange: StoreChangePublisher
+    let stackPanel: PasteStackWindowController
     let hudViewModel: HUDViewModel
-    let autoBackup: AutoBackupCoordinator
 
-    init() {
-        let container = SharedModelContainer.shared
-        self.container = container
-        let context = ModelContext(container)
-        self.context = context
-        SharedModelContainer.seedIfNeeded(context: context)
+    private final class ActionBridge: @unchecked Sendable {
+        var onPasteLatestPlain: () async -> Void = {}
+        var onToggleStack: () -> Void = {}
+        var onPasteAllStack: () async -> Void = {}
+        var onUndoStack: () -> Void = {}
+        var onCyclePinboard: (Bool) -> Void = { _ in }
+    }
+
+    private let bridge = ActionBridge()
+    private var isObservingStack = false
+
+    init(store: LocalStore = .shared) {
+        self.store = store
+        store.seedIfNeeded()
 
         let excludes = ExcludeRuleStore()
         self.excludes = excludes
         let privacy = PrivacySettings.shared
         self.privacy = privacy
 
-        let watcher = ClipboardWatcher(context: context, excludes: excludes, privacy: privacy)
+        let watcher = ClipboardWatcher(store: store, excludes: excludes, privacy: privacy)
         self.watcher = watcher
 
         let stack = PasteStack()
@@ -46,109 +49,120 @@ final class AppEnvironment {
         let interceptor = CommandVInterceptor()
         self.stackInterceptor = interceptor
 
-        let paster = Paster(watcher: watcher, interceptor: interceptor)
+        let paster = Paster(watcher: watcher, interceptor: interceptor, store: store)
         self.paster = paster
 
-        let storeChange = StoreChangePublisher()
-        self.storeChange = storeChange
-
-        let viewModel = HUDViewModel(context: context)
+        let viewModel = HUDViewModel(store: store)
         self.hudViewModel = viewModel
 
         let hud = HUDWindowController(viewModel: viewModel, paster: paster)
         self.hud = hud
 
-        paster.onDidPaste = { [weak viewModel] id in
-            guard let viewModel else { return }
-            if let item = viewModel.items.first(where: { $0.id == id }) {
-                item.lastUsedAt = .now
-                try? item.modelContext?.save()
-                viewModel.reload()
-            }
-        }
+        let actionBridge = self.bridge
+        self.stackPanel = PasteStackWindowController(
+            stack: stack,
+            paster: paster,
+            store: store,
+            onPasteAll: { await actionBridge.onPasteAllStack() },
+            onUndo: { actionBridge.onUndoStack() }
+        )
 
-        let sync = SyncCoordinator()
-        self.sync = sync
-        let sharing = PinboardSharingCoordinator()
-        self.sharing = sharing
-
-        let hotkeys = HotkeyCenter(
+        self.hotkeys = HotkeyCenter(
             hud: hud,
             paster: paster,
             stack: stack,
-            pasteLatestPlain: { [weak hud] in await hud?.pasteLatestPlain() },
-            toggleStack: { [weak stack, weak interceptor, weak paster] in
-                guard let stack, let interceptor else { return }
-                if stack.isActive {
-                    stack.deactivate()
-                    interceptor.stop()
-                } else {
-                    stack.activate()
-                    interceptor.onCommandVIntercept = { [weak stack, weak paster, weak interceptor] in
-                        MainActor.assumeIsolated {
-                            guard let stack, let paster, let interceptor else { return false }
-                            guard let head = stack.popHead() else {
-                                // Stack is empty — exit stack mode and pass user's ⌘V through.
-                                stack.deactivate()
-                                interceptor.stop()
-                                return false
-                            }
-                            let payload = PastePayload(head)
-                            if !stack.isActive {
-                                // Last item popped — stop intercepting immediately.
-                                interceptor.stop()
-                            }
-                            // Pause interception while pasting so our injected ⌘V isn't re-captured.
-                            Task { @MainActor in
-                                interceptor.pauseInterception()
-                                defer { interceptor.resumeInterception() }
-                                await paster.paste(payload)
-                            }
-                            return true
-                        }
-                    }
-                    if !interceptor.start() {
-                        stack.deactivate()
-                        AppSettings.shared.playErrorSound()
-                        Logger(subsystem: "com.research.pasteclone", category: "AppEnvironment")
-                            .error("Failed to start CommandVInterceptor — Accessibility permission may be missing")
-                    }
-                }
-            },
-            cyclePinboard: { [weak viewModel] forward in
-                viewModel?.cyclePinboard(forward: forward)
-            }
+            pasteLatestPlain: { await actionBridge.onPasteLatestPlain() },
+            toggleStack: { actionBridge.onToggleStack() },
+            pasteAllStack: { await actionBridge.onPasteAllStack() },
+            cyclePinboard: { forward in actionBridge.onCyclePinboard(forward) }
         )
-        self.hotkeys = hotkeys
 
-        // Route new captures into Paste Stack while it's active.
+        actionBridge.onPasteLatestPlain = { [weak self] in
+            await self?.hud.pasteLatestPlain()
+        }
+        actionBridge.onToggleStack = { [weak self] in
+            self?.handlePasteStackShortcut()
+        }
+        actionBridge.onPasteAllStack = { [weak self] in
+            await self?.pasteAllFromStack()
+        }
+        actionBridge.onUndoStack = { [weak self] in
+            self?.undoPasteStack()
+        }
+        actionBridge.onCyclePinboard = { [weak viewModel] forward in
+            viewModel?.cyclePinboard(forward: forward)
+        }
+
+        hud.onBeforeShow = { [weak watcher] in
+            watcher?.pollOnce(synchronousCommit: true)
+        }
+        hud.onShow = { [weak watcher] in
+            _ = watcher?.evaluatePollingTier(isHUDVisible: true)
+        }
+        hud.onDismiss = { [weak watcher] in
+            _ = watcher?.evaluatePollingTier(isHUDVisible: false)
+        }
+
+        watcher.isStackActiveProvider = { [weak stack] in
+            stack?.isActive == true
+        }
+        watcher.isHUDVisibleProvider = { [weak hud] in
+            hud?.window?.isVisible == true
+        }
         watcher.stackHandler = { [weak stack] item in
             stack?.append(item)
         }
 
-        self.autoBackup = AutoBackupCoordinator(context: context)
+        paster.onDidPaste = { [weak store, weak viewModel] id in
+            try? store?.touchItem(id: id)
+            viewModel?.reload()
+        }
+
+        startStackObservation()
+    }
+
+    private func startStackObservation() {
+        guard !isObservingStack else { return }
+        isObservingStack = true
+        observeNextStackState()
+    }
+
+    private func observeNextStackState() {
+        guard isObservingStack else { return }
+        withObservationTracking {
+            _ = stack.isActive
+            _ = stack.canUndo
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isObservingStack else { return }
+                if !self.stack.isActive {
+                    self.stackInterceptor.stop()
+                }
+                if !self.stack.isActive && !self.stack.canUndo {
+                    self.stackPanel.hide()
+                }
+                _ = self.watcher.evaluatePollingTier()
+                self.observeNextStackState()
+            }
+        }
     }
 
     func bootstrap() {
-        _ = AppSettings.shared  // Boot the observer.
+        _ = AppSettings.shared
         LoginItem.syncWithUserDefaults()
         watcher.start()
         hotkeys.register()
-        // 不主动 prompt 系统对话框 —— 已授权用户每次启动都被打扰；
-        // 未授权时由 Onboarding / Settings 里的入口引导用户主动开启。
-        HistoryPruner.prune(context: context)
-        autoBackup.start()
+        HistoryPruner.prune(store: store)
 
         wireHUDNotifications()
+        wireStoreNotifications()
 
         #if DEBUG
-        // 调试入口：外部可通过 distributed notification 唤起 HUD
         DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.research.pasteclone.showHUD"),
             object: nil,
             queue: .main
         ) { [weak hud] _ in
-            NSLog("[PasteClone] showHUD notification received")
             Task { @MainActor in hud?.show() }
         }
         DistributedNotificationCenter.default().addObserver(
@@ -156,7 +170,6 @@ final class AppEnvironment {
             object: nil,
             queue: .main
         ) { [weak hud] _ in
-            NSLog("[PasteClone] pasteSelection notification received")
             Task { @MainActor in await hud?.pasteSelection() }
         }
         DistributedNotificationCenter.default().addObserver(
@@ -164,12 +177,8 @@ final class AppEnvironment {
             object: nil,
             queue: .main
         ) { _ in
-            NSLog("[PasteClone] openPrefs notification received")
             Task { @MainActor in
-                if NSApp.activationPolicy() != .regular {
-                    NSApp.setActivationPolicy(.regular)
-                }
-                NSApp.activate(ignoringOtherApps: true)
+                ActivationPolicyCoordinator.shared.promoteToRegular()
                 try? await Task.sleep(for: .milliseconds(200))
                 NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             }
@@ -177,17 +186,162 @@ final class AppEnvironment {
         #endif
 
         log.info("bootstrap done, ready; loginItem=\(String(describing: LoginItem.status), privacy: .public)")
-
-        // 启动后 3s 起步,把没有缩略图的存量 item 后台补全 —— HUD 卡片墙从此都走 thumbnail 渲染。
-        ThumbnailBackfill.scheduleIfNeeded(context: context)
+        ThumbnailBackfill.scheduleIfNeeded(store: store)
     }
+
+    // MARK: - Unified Paste Stack 2.0 Coordination
+
+    func handlePasteStackShortcut() {
+        if hud.window?.isVisible == true && !hudViewModel.multiSelection.isEmpty {
+            let selected = hudViewModel.orderedMultiSelection()
+            if !selected.isEmpty {
+                activatePasteStack(with: selected)
+                hudViewModel.clearMultiSelection()
+                hud.dismiss()
+                return
+            }
+        }
+        togglePasteStack()
+    }
+
+    func togglePasteStack() {
+        if stack.isActive {
+            stack.deactivate()
+            stackInterceptor.stop()
+            syncStackPanelVisibility()
+            _ = watcher.evaluatePollingTier()
+        } else {
+            activatePasteStack(with: [])
+        }
+    }
+
+    func activatePasteStack(with items: [ClipboardItem]) {
+        stack.activate(with: items)
+        if !armStackInterceptor() {
+            stack.deactivate()
+            stackPanel.hide()
+            AppSettings.shared.playErrorSound()
+            log.error("Failed to start CommandVInterceptor — Accessibility permission may be missing")
+            return
+        }
+        stackPanel.show()
+        _ = watcher.evaluatePollingTier()
+    }
+
+    func undoPasteStack() {
+        guard stack.undo() else { return }
+        if stack.isActive {
+            if !armStackInterceptor() {
+                AppSettings.shared.playErrorSound()
+            }
+        }
+        syncStackPanelVisibility()
+        _ = watcher.evaluatePollingTier()
+    }
+
+    func pasteAllFromStack() async {
+        let items = stack.popAllInOrder()
+        guard !items.isEmpty else { return }
+        stackInterceptor.stop()
+        syncStackPanelVisibility()
+        _ = watcher.evaluatePollingTier()
+
+        let payloads = items.map { PastePayload($0, blobs: store.blobs) }
+        if hud.window?.isVisible == true {
+            hud.dismiss()
+        }
+        stackInterceptor.pauseInterception()
+        defer { stackInterceptor.resumeInterception() }
+        await paster.pasteSequence(payloads)
+    }
+
+    func resetAllLocalData() throws {
+        try store.resetAllLocalData()
+        stackInterceptor.stop()
+        stack.resetForLocalDataWipe()
+        stackPanel.hide()
+        hudViewModel.reloadPinboards()
+        hudViewModel.reload()
+        _ = watcher.evaluatePollingTier()
+    }
+
+    private func armStackInterceptor() -> Bool {
+        stackInterceptor.onCommandVIntercept = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return false }
+                guard let head = self.stack.popHead() else {
+                    self.stack.deactivate()
+                    self.stackInterceptor.stop()
+                    self.syncStackPanelVisibility()
+                    _ = self.watcher.evaluatePollingTier()
+                    return false
+                }
+                let payload = PastePayload(head, blobs: self.store.blobs)
+                if !self.stack.isActive {
+                    self.stackInterceptor.stop()
+                }
+                self.syncStackPanelVisibility()
+                _ = self.watcher.evaluatePollingTier()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.stackInterceptor.pauseInterception()
+                    defer { self.stackInterceptor.resumeInterception() }
+                    await self.paster.paste(payload)
+                }
+                return true
+            }
+        }
+        return stackInterceptor.start()
+    }
+
+    private func syncStackPanelVisibility() {
+        if stack.isActive || stack.canUndo {
+            stackPanel.show()
+        } else {
+            stackPanel.hide()
+        }
+    }
+
+    // MARK: - Notifications & Sharing
 
     private func resolveItem(id: UUID) -> ClipboardItem? {
         if let item = hudViewModel.items.first(where: { $0.id == id }) {
             return item
         }
-        let desc = FetchDescriptor<ClipboardItem>(predicate: #Predicate { $0.id == id })
-        return try? context.fetch(desc).first
+        return store.fetchItem(id: id)
+    }
+
+    private func wireStoreNotifications() {
+        let nc = NotificationCenter.default
+
+        notificationObservers.append(
+            nc.addObserver(forName: .localStoreDidChange, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hudViewModel.reloadPinboards()
+                    self.hudViewModel.reload()
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(forName: .localStoreDidReset, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hudViewModel.reloadPinboards()
+                    self.hudViewModel.reload()
+                    self.syncStackPanelVisibility()
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(forName: .clipboardItemCaptured, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.hudViewModel.reload()
+                }
+            }
+        )
     }
 
     private func wireHUDNotifications() {
@@ -254,12 +408,9 @@ final class AppEnvironment {
     private func share(_ item: ClipboardItem) {
         let shareItems: [Any]
         if !item.fileBookmarks.isEmpty {
-            let urls = item.fileBookmarks.compactMap { bookmark -> URL? in
-                var stale = false
-                return try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-            }
+            let urls = BookmarkResolver.resolve(item.fileBookmarks)
             shareItems = urls.isEmpty ? [item.plainText ?? item.preview] : urls
-        } else if let imageData = item.imageFullData ?? item.imageData,
+        } else if let imageData = store.blobData(for: item.imageFullHash ?? item.thumbnailHash),
                   let image = NSImage(data: imageData) {
             shareItems = [image]
         } else if let urlString = item.webURLString, let url = URL(string: urlString) {

@@ -43,8 +43,8 @@ targets:
       properties:
         CFBundleName: PasteClone
         CFBundleDisplayName: PasteClone
-        CFBundleShortVersionString: "0.1.2"
-        CFBundleVersion: "3"
+        CFBundleShortVersionString: "0.1.30"
+        CFBundleVersion: "31"
         LSUIElement: true
         LSMinimumSystemVersion: "15.0"
         NSPasteboardUsageDescription: "PasteClone monitors the clipboard to build a searchable history."
@@ -52,12 +52,21 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSHumanReadableCopyright: "Research only. Not for redistribution."
         NSPrincipalClass: NSApplication
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.research.pasteclone.item-id
+            UTTypeDescription: PasteClone Clipboard Item Identifier
+            UTTypeConformsTo:
+              - public.data
+          - UTTypeIdentifier: com.research.pasteclone.pinboard-id
+            UTTypeDescription: PasteClone Pinboard Identifier
+            UTTypeConformsTo:
+              - public.data
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.research.pasteclone
-        CODE_SIGN_ENTITLEMENTS: PasteClone/Resources/PasteClone.entitlements
-        MARKETING_VERSION: "0.1.2"
-        CURRENT_PROJECT_VERSION: "3"
+        CODE_SIGN_ENTITLEMENTS: PasteClone/Resources/PasteClone.local.entitlements
+        MARKETING_VERSION: "0.1.30"
+        CURRENT_PROJECT_VERSION: "31"
         ENABLE_PREVIEWS: YES
         GENERATE_INFOPLIST_FILE: NO
   PasteCloneTests:

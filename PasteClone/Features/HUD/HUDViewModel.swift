@@ -1,41 +1,120 @@
+import CryptoKit
 import Foundation
 import Observation
-import SwiftData
 
 @MainActor
 @Observable
 final class HUDViewModel {
     var items: [ClipboardItem] = []
+    private(set) var searchResultsByID: [UUID: SearchResultItem] = [:]
     var pinboards: [Pinboard] = []
     var sourceApps: [SearchSourceApp] = []
     var query: SearchQuery = .init()
     var selectedIndex: Int = 0
     var selectionAnchorIndex: Int = 0
     var multiSelection: Set<UUID> = []
+    var revealedItemIDs: Set<UUID> = []
     var isSearching: Bool = false
     var isPreviewing: Bool = false
     var isFilterPanelPresented: Bool = false
     var canLoadMore: Bool = false
 
-    /// items 的 id → index 查表,O(1) 替换 firstIndex(where:) 线性扫。
-    /// 每次 items 重新赋值后同步重建。
+    // Editing / creation state
+    var renamingItemID: UUID?
+    var editingItemID: UUID?
+    var isCreatingSnippet: Bool = false
+    var isCreatingPinboard: Bool = false
+
+    /// O(1) id -> index lookup table rebuilt whenever `items` changes.
     private var itemIndex: [UUID: Int] = [:]
     private var fetchLimit: Int = SearchService.defaultPageSize
 
     func indexOfItem(id: UUID) -> Int? { itemIndex[id] }
 
     let search: SearchService
-    private let context: ModelContext
+    let store: LocalStore
 
-    init(context: ModelContext) {
-        self.context = context
-        self.search = SearchService(context: context)
+    init(store: LocalStore = .shared) {
+        self.store = store
+        self.search = SearchService(store: store)
         reloadPinboards()
         reload()
     }
 
-    /// HUD 弹出前的轻量复位。返回是否还需要在出窗前同步 reload
-    ///（搜索/筛选态下内存里的 items 与默认列表不一致，不能拿来当首帧热缓存）。
+    var searchQueryKey: String {
+        guard isSearching || !query.text.isEmpty else { return "" }
+        return query.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func matchedTerms(for itemID: UUID) -> [String] {
+        searchResultsByID[itemID]?.matchedTerms ?? []
+    }
+
+    func isItemPrivate(_ item: ClipboardItem) -> Bool {
+        guard let pinboardID = item.pinboardID else { return false }
+        return pinboards.first(where: { $0.id == pinboardID })?.isPrivate == true
+    }
+
+    func isPrivacyMasked(_ item: ClipboardItem) -> Bool {
+        isItemPrivate(item) && !revealedItemIDs.contains(item.id)
+    }
+
+    func togglePrivacyReveal(for itemID: UUID) {
+        if revealedItemIDs.contains(itemID) {
+            revealedItemIDs.remove(itemID)
+        } else {
+            revealedItemIDs.insert(itemID)
+        }
+    }
+
+    func revealPrivacy(for itemID: UUID) {
+        revealedItemIDs.insert(itemID)
+    }
+
+    var smartSearchHints: [SearchHint] {
+        let allHints = SearchQueryParser.hints(for: pinboards)
+        let existingLower = query.text.lowercased()
+        let filtered = allHints.filter { !existingLower.contains($0.token.lowercased()) }
+        let lastToken = query.text.split(whereSeparator: \.isWhitespace).last.map(String.init)?.lowercased() ?? ""
+        if !lastToken.isEmpty && (lastToken.contains(":") || "type:date:pin:app:is:".contains(lastToken)) {
+            let prefixMatched = filtered.filter {
+                $0.token.lowercased().hasPrefix(lastToken) || $0.label.lowercased().hasPrefix(lastToken)
+            }
+            if !prefixMatched.isEmpty {
+                return Array(prefixMatched.prefix(8))
+            }
+        }
+        return Array(filtered.prefix(8))
+    }
+
+    func applySearchHint(_ hint: SearchHint) {
+        let trimmed = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            query.text = hint.token + " "
+        } else if let lastRange = query.text.rangeOfCharacter(from: .whitespacesAndNewlines, options: .backwards) {
+            let suffix = String(query.text[lastRange.upperBound...]).lowercased()
+            if !suffix.isEmpty, hint.token.lowercased().hasPrefix(suffix) {
+                query.text = String(query.text[..<lastRange.upperBound]) + hint.token + " "
+            } else {
+                query.text = trimmed + " " + hint.token + " "
+            }
+        } else if hint.token.lowercased().hasPrefix(trimmed.lowercased()) && trimmed.contains(":") {
+            query.text = hint.token + " "
+        } else {
+            query.text = trimmed + " " + hint.token + " "
+        }
+        isSearching = true
+        reload()
+    }
+
+    var searchSuggestions: [String] {
+        guard isSearching else { return [] }
+        let trimmed = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, items.isEmpty else { return [] }
+        return search.suggestions(for: trimmed)
+    }
+
+    /// Lightweight reset before presenting the HUD. Returns whether a synchronous reload is required.
     @discardableResult
     func prepareForShow() -> Bool {
         debounceTask?.cancel()
@@ -54,7 +133,12 @@ final class HUDViewModel {
         isFilterPanelPresented = false
         isSearching = false
         isPreviewing = false
+        isCreatingSnippet = false
+        isCreatingPinboard = false
+        renamingItemID = nil
+        editingItemID = nil
         multiSelection.removeAll()
+        revealedItemIDs.removeAll()
         selectedIndex = 0
         selectionAnchorIndex = 0
         fetchLimit = SearchService.defaultPageSize
@@ -64,13 +148,15 @@ final class HUDViewModel {
     func reload() {
         let signpost = HUDSignpost.begin(.hudReload)
         defer { HUDSignpost.end(.hudReload, signpost) }
-        // sourceApps 只在过滤面板打开时算，避免每次 HUD 弹出扫全表。
         if isFilterPanelPresented {
             sourceApps = search.sourceApps()
         }
-        items = search.search(query, limit: fetchLimit)
+        let results = search.search(query, limit: fetchLimit)
+        items = results.map(\.item)
+        searchResultsByID = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
         canLoadMore = items.count >= fetchLimit
         rebuildIndex()
+        multiSelection = multiSelection.filter { itemIndex[$0] != nil }
         if items.isEmpty {
             selectedIndex = 0
             selectionAnchorIndex = 0
@@ -86,12 +172,13 @@ final class HUDViewModel {
         }
     }
 
-    /// 滚近末尾时再拉一页。
     func loadMoreIfNeeded(currentIndex: Int) {
         guard canLoadMore, currentIndex >= items.count - 8 else { return }
         fetchLimit += SearchService.pageIncrement
         let keepSelection = selectedIndex
-        items = search.search(query, limit: fetchLimit)
+        let results = search.search(query, limit: fetchLimit)
+        items = results.map(\.item)
+        searchResultsByID = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
         canLoadMore = items.count >= fetchLimit
         rebuildIndex()
         selectedIndex = min(keepSelection, max(0, items.count - 1))
@@ -105,22 +192,43 @@ final class HUDViewModel {
     }
 
     func reloadPinboards() {
-        var descriptor = FetchDescriptor<Pinboard>(sortBy: [SortDescriptor(\.sortOrder)])
-        descriptor.fetchLimit = 100
-        pinboards = (try? context.fetch(descriptor)) ?? []
+        pinboards = store.fetchPinboards()
+        let validIDs = Set(pinboards.map(\.id))
+        query.pinboardIDs = query.pinboardIDs.intersection(validIDs)
     }
 
-    func selectPinboard(_ id: UUID?) {
-        query.pinboardID = id
+    func selectPinboard(_ id: UUID?, additive: Bool = false) {
+        guard let id else {
+            query.pinboardIDs.removeAll()
+            reload()
+            return
+        }
+        if additive {
+            if query.pinboardIDs.contains(id) {
+                query.pinboardIDs.remove(id)
+            } else {
+                query.pinboardIDs.insert(id)
+            }
+        } else if query.pinboardIDs == [id] {
+            query.pinboardIDs.removeAll()
+        } else {
+            query.pinboardIDs = [id]
+        }
         reload()
     }
 
     func cyclePinboard(forward: Bool) {
         let ids: [UUID?] = [nil] + pinboards.map { Optional($0.id) }
         guard !ids.isEmpty else { return }
-        let current = ids.firstIndex(of: query.pinboardID) ?? 0
+        let currentID: UUID? = query.pinboardIDs.count == 1 ? query.pinboardIDs.first : nil
+        let current = ids.firstIndex(of: currentID) ?? 0
         let next = forward ? (current + 1) % ids.count : (current - 1 + ids.count) % ids.count
-        selectPinboard(ids[next])
+        if let nextID = ids[next] {
+            query.pinboardIDs = [nextID]
+        } else {
+            query.pinboardIDs.removeAll()
+        }
+        reload()
     }
 
     func setSearchText(_ text: String) {
@@ -128,8 +236,6 @@ final class HUDViewModel {
         scheduleDebouncedReload()
     }
 
-    /// 搜索框输入的高频路径走 debounce —— 用户连打 5 个字符不应该触发 5 次全表 reload,
-    /// 等 80ms 没新输入再统一 reload 一次。
     private var debounceTask: Task<Void, Never>?
     private func scheduleDebouncedReload() {
         debounceTask?.cancel()
@@ -196,6 +302,14 @@ final class HUDViewModel {
         multiSelection = Set(bounds.compactMap { items.indices.contains($0) ? items[$0].id : nil })
     }
 
+    func selectRange(to index: Int) {
+        guard items.indices.contains(index) else { return }
+        let anchor = items.indices.contains(selectionAnchorIndex) ? selectionAnchorIndex : index
+        selectedIndex = index
+        let bounds = min(anchor, index)...max(anchor, index)
+        multiSelection = Set(bounds.map { items[$0].id })
+    }
+
     func selectAll() {
         multiSelection = Set(items.map(\.id))
     }
@@ -215,11 +329,11 @@ final class HUDViewModel {
     func showSelectedInOrigin() {
         guard let item = selectedItem else { return }
         let targetID = item.id
-        query = SearchQuery(pinboardID: item.pinboard?.id)
+        query = SearchQuery(pinboardIDs: item.pinboardID.map { [$0] } ?? [])
         isSearching = false
         isFilterPanelPresented = false
         reload()
-        if let index = items.firstIndex(where: { $0.id == targetID }) {
+        if let index = indexOfItem(id: targetID) {
             jumpToIndex(index)
         }
     }
@@ -242,6 +356,7 @@ final class HUDViewModel {
         } else {
             multiSelection.insert(id)
         }
+        selectedIndex = index
         selectionAnchorIndex = index
     }
 
@@ -255,152 +370,165 @@ final class HUDViewModel {
     }
 
     func toggleFavorite(_ item: ClipboardItem) {
-        item.isFavorite.toggle()
-        try? context.save()
+        try? store.setFavorite(id: item.id, isFavorite: !item.isFavorite)
+        reload()
     }
 
     func delete(_ item: ClipboardItem) {
-        let id = item.id
-        context.delete(item)
-        try? context.save()
-        SearchIndex.shared.delete(id: id)
+        try? store.deleteItems(ids: [item.id])
+        multiSelection.remove(item.id)
         reload()
     }
 
     func deleteSelected() {
         let selectedItems = orderedMultiSelection()
         let targets = selectedItems.isEmpty ? [selectedItem].compactMap { $0 } : selectedItems
-        for item in targets {
-            let id = item.id
-            context.delete(item)
-            SearchIndex.shared.delete(id: id)
-        }
-        try? context.save()
+        guard !targets.isEmpty else { return }
+        try? store.deleteItems(ids: targets.map(\.id))
         clearMultiSelection()
         reload()
     }
 
     func pin(_ item: ClipboardItem, to pinboard: Pinboard?) {
-        item.pinboard = pinboard
-        try? context.save()
-        // Re-index so pinboard membership changes are searchable.
-        SearchIndex.shared.upsert(item: item)
-        // If the destination pinboard is shared, push the item up to its CKShare zone.
-        if let pinboard, pinboard.isShared {
-            let sharing = PinboardSharingCoordinator()
-            Task { try? await sharing.uploadNewItem(item, to: pinboard) }
-        }
+        pin(itemIDs: [item.id], to: pinboard?.id)
+    }
+
+    func pin(itemIDs: [UUID], to pinboardID: UUID?) {
+        guard !itemIDs.isEmpty else { return }
+        try? store.pin(itemIDs: itemIDs, to: pinboardID)
         reload()
     }
 
-    // MARK: - Editing
+    func reorderPinboards(orderedIDs: [UUID]) {
+        guard !orderedIDs.isEmpty else { return }
+        try? store.reorderPinboards(orderedIDs: orderedIDs)
+        reloadPinboards()
+    }
 
-    var renamingItemID: UUID?
-    var editingItemID: UUID?
+    // MARK: - Inline Rename (⌘R) & Edit (⌘E)
 
     func beginRenameSelected() {
         guard let item = selectedItem else { return }
         renamingItemID = item.id
     }
 
-    func endRename(with newTitle: String?) {
-        guard let id = renamingItemID,
-              let item = items.first(where: { $0.id == id }) else {
+    func beginRename(id: UUID) {
+        renamingItemID = id
+    }
+
+    func renameItem(id: UUID, to newTitle: String?) {
+        let trimmed = newTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        try? store.updateTitle(id: id, title: normalized)
+        if renamingItemID == id {
             renamingItemID = nil
-            return
         }
-        if let newTitle, !newTitle.isEmpty {
-            item.preview = newTitle
-            try? context.save()
-            SearchIndex.shared.upsert(item: item)
-        }
+        reload()
+    }
+
+    func endRename(with newTitle: String?) {
+        guard let id = renamingItemID else { return }
+        renameItem(id: id, to: newTitle)
+    }
+
+    func cancelRename() {
         renamingItemID = nil
     }
 
     func beginEditSelected() {
         guard let item = selectedItem else { return }
+        let kind = item.primaryKind
+        guard kind == .text || kind == .richText || kind == .html || kind == .link else { return }
         editingItemID = item.id
     }
 
-    func endEdit(with newText: String?) {
-        guard let id = editingItemID,
-              let item = items.first(where: { $0.id == id }) else {
-            editingItemID = nil
-            return
-        }
-        if let newText {
-            item.plainText = newText
-            item.preview = String(newText.prefix(400))
-            try? context.save()
-            SearchIndex.shared.upsert(item: item)
-        }
+    func endEdit(plainText: String, webURLString: String? = nil) {
+        guard let id = editingItemID else { return }
+        try? store.updateContent(id: id, plainText: plainText, webURLString: webURLString)
         editingItemID = nil
-    }
-
-    func createNewTextItem(_ text: String = "") {
-        let item = ClipboardItem(
-            kinds: [.text],
-            preview: text.isEmpty ? "New Text Item" : String(text.prefix(400)),
-            plainText: text,
-            contentHash: "new-\(UUID().uuidString)"
-        )
-        context.insert(item)
-        try? context.save()
-        SearchIndex.shared.upsert(item: item)
         reload()
     }
 
-    func createNewPinboard(name: String = "New Pinboard") {
-        let board = Pinboard(name: name, sortOrder: pinboards.count, symbolName: "pin")
-        context.insert(board)
-        try? context.save()
+    func cancelEdit() {
+        editingItemID = nil
+    }
+
+    // MARK: - Quick Create
+
+    func createNewTextItem(_ text: String = "", title: String? = nil) {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        let targetPinboardID = query.pinboardIDs.count == 1 ? query.pinboardIDs.first : nil
+        let preview = text.isEmpty ? (normalizedTitle ?? "New Text Item") : String(text.prefix(400))
+        let uniqueHash = "snippet-\(UUID().uuidString)"
+        let item = ClipboardItem(
+            kinds: [.text],
+            title: normalizedTitle,
+            preview: preview,
+            plainText: text,
+            contentHash: uniqueHash,
+            pinboardID: targetPinboardID
+        )
+        _ = try? store.insertItem(item)
+        reload()
+    }
+
+    func createNewPinboard(
+        name: String = "New Pinboard",
+        symbolName: String = "pin",
+        colorToken: String? = nil,
+        isPrivate: Bool = false
+    ) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty ? "New Pinboard" : trimmed
+        _ = try? store.createPinboard(
+            name: finalName,
+            symbolName: symbolName,
+            colorToken: colorToken,
+            isPrivate: isPrivate
+        )
         reloadPinboards()
     }
 
     // MARK: - Undo
 
-    private var deletedHistory: [(id: UUID, snapshot: PortableItemSnapshot)] = []
+    private var deletedHistory: [DeletedSnapshot] = []
 
-    struct PortableItemSnapshot {
-        let createdAt: Date
-        let sourceBundleID: String?
-        let sourceAppName: String?
-        let kinds: Set<ClipboardKind>
-        let preview: String
-        let plainText: String?
-        let contentHash: String
+    private struct DeletedSnapshot {
+        let item: ClipboardItem
+        let thumbnailData: Data?
+        let imageFullData: Data?
+        let rtfData: Data?
+        let htmlData: Data?
+        let rawPasteboardItems: Data?
     }
 
     func undoLastAction() {
         guard let last = deletedHistory.popLast() else { return }
-        let snap = last.snapshot
-        let item = ClipboardItem(
-            id: last.id,
-            createdAt: snap.createdAt,
-            sourceBundleID: snap.sourceBundleID,
-            sourceAppName: snap.sourceAppName,
-            kinds: snap.kinds,
-            preview: snap.preview,
-            plainText: snap.plainText,
-            contentHash: snap.contentHash
+        _ = try? store.insertItem(
+            last.item,
+            thumbnailData: last.thumbnailData,
+            imageFullData: last.imageFullData,
+            rtfData: last.rtfData,
+            htmlData: last.htmlData,
+            rawPasteboardItems: last.rawPasteboardItems
         )
-        context.insert(item)
-        try? context.save()
-        SearchIndex.shared.upsert(item: item)
         reload()
     }
 
     func deleteAndRemember(_ item: ClipboardItem) {
-        let snap = PortableItemSnapshot(
-            createdAt: item.createdAt,
-            sourceBundleID: item.sourceBundleID,
-            sourceAppName: item.sourceAppName,
-            kinds: item.kinds,
-            preview: item.preview,
-            plainText: item.plainText,
-            contentHash: item.contentHash
+        let snap = DeletedSnapshot(
+            item: item,
+            thumbnailData: store.blobData(for: item.thumbnailHash),
+            imageFullData: store.blobData(for: item.imageFullHash),
+            rtfData: store.blobData(for: item.rtfHash),
+            htmlData: store.blobData(for: item.htmlHash),
+            rawPasteboardItems: store.blobData(for: item.rawItemsHash)
         )
-        deletedHistory.append((item.id, snap))
+        deletedHistory.append(snap)
+        if deletedHistory.count > 50 {
+            deletedHistory.removeFirst(deletedHistory.count - 50)
+        }
         delete(item)
     }
 }

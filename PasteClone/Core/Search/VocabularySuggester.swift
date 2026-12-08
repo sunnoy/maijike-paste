@@ -3,7 +3,7 @@ import Foundation
 /// Lightweight vocabulary + spell-correction service that stands in for SQLite's
 /// `spellfix1` extension (which isn't compiled into the system sqlite).
 ///
-/// - Keeps a histogram of seen tokens (`vocabulary(term, count)` table in `SearchIndex`).
+/// - Keeps a histogram of seen tokens (`vocabulary(term, count)` table in `LocalStore`).
 /// - For a misspelled query, suggests the closest known terms by Levenshtein distance
 ///   plus length penalty, biased by frequency.
 @MainActor
@@ -13,9 +13,33 @@ final class VocabularySuggester {
     /// Maximum number of terms kept in memory so Levenshtein scans stay fast.
     private static let maxVocabularySize = 5_000
 
+    private let store: LocalStore
     /// In-memory copy of the vocabulary table for fast lookup. Loaded lazily.
     private var terms: [String: Int] = [:]
     private var loaded = false
+    nonisolated(unsafe) private var resetObserver: (any NSObjectProtocol)?
+
+    init(store: LocalStore = .shared) {
+        self.store = store
+        self.resetObserver = NotificationCenter.default.addObserver(
+            forName: .localStoreDidReset,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.clearCache() }
+        }
+    }
+
+    deinit {
+        if let resetObserver {
+            NotificationCenter.default.removeObserver(resetObserver)
+        }
+    }
+
+    func clearCache() {
+        terms.removeAll()
+        loaded = false
+    }
 
     func record(_ text: String) {
         let tokens = Self.tokenize(text)
@@ -24,8 +48,7 @@ final class VocabularySuggester {
             terms[token, default: 0] += 1
         }
         trimVocabularyIfNeeded()
-        // Best-effort persist into SearchIndex.vocabulary.
-        SearchIndex.shared.recordVocabulary(tokens: tokens)
+        store.recordVocabulary(tokens: tokens)
     }
 
     func suggestions(for query: String, limit: Int = 5) -> [String] {
@@ -52,7 +75,7 @@ final class VocabularySuggester {
     private func ensureLoaded() {
         guard !loaded else { return }
         loaded = true
-        terms = SearchIndex.shared.loadVocabulary(limit: Self.maxVocabularySize)
+        terms = store.loadVocabulary(limit: Self.maxVocabularySize)
         trimVocabularyIfNeeded()
     }
 

@@ -3,10 +3,9 @@ import KeyboardShortcuts
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Mirrors Paste 6.5.2 Settings tree (see spec A.13).
+/// Pure-local Settings tree (8 tabs).
 struct PreferencesScene: View {
     @ObservedObject var excludes: ExcludeRuleStore
-    @ObservedObject var sync: SyncCoordinator
     @ObservedObject var privacy: PrivacySettings
     @ObservedObject var watcher: ClipboardWatcher
     var environment: AppEnvironment
@@ -19,8 +18,6 @@ struct PreferencesScene: View {
                 .tabItem { Label("Paste Items", systemImage: "doc.on.clipboard") }
             KeyboardPane()
                 .tabItem { Label("Keyboard", systemImage: "command") }
-            SyncPane(sync: sync)
-                .tabItem { Label("iCloud Sync", systemImage: "icloud") }
             HistoryPane(environment: environment)
                 .tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
             PrivacyPane(excludes: excludes, privacy: privacy)
@@ -183,58 +180,14 @@ private struct KeyboardPane: View {
     }
 }
 
-// MARK: - Sync
-
-private struct SyncPane: View {
-    @ObservedObject var sync: SyncCoordinator
-    @AppStorage("syncEnabled") private var syncEnabled: Bool = false
-
-    var body: some View {
-        Form {
-            Section("iCloud Sync") {
-                Toggle("Enable iCloud sync", isOn: $syncEnabled)
-                    .help("Requires app restart")
-
-                LabeledContent("Status", value: statusText)
-
-                if let last = sync.lastSyncDate {
-                    LabeledContent("Synced", value: last.formatted(date: .numeric, time: .shortened))
-                } else {
-                    LabeledContent("Synced", value: "never")
-                }
-
-                if let error = sync.lastError {
-                    Text(error).font(.caption).foregroundStyle(.red)
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .padding()
-    }
-
-    private var statusText: String {
-        switch sync.accountStatus {
-        case .available: return "Available"
-        case .noAccount: return "Check your iCloud settings"
-        case .restricted: return "Restricted"
-        case .couldNotDetermine: return "Unknown"
-        case .temporarilyUnavailable: return "Temporarily unavailable"
-        @unknown default: return "Unknown"
-        }
-    }
-}
-
 // MARK: - History
 
 private struct HistoryPane: View {
     var environment: AppEnvironment
     @AppStorage("historyRetentionDays") private var retentionDays: Int = 30
     @AppStorage("historyForever") private var forever: Bool = false
-    @AppStorage("autoBackupEnabled") private var autoBackupEnabled: Bool = false
-    @AppStorage("autoBackupIntervalHours") private var autoBackupIntervalHours: Int = 6
-    @AppStorage("autoBackupKeepCount") private var autoBackupKeepCount: Int = 7
-    @ObservedObject private var settings = AppSettings.shared
     @State private var ioMessage: String?
+    @State private var showResetConfirm = false
 
     var body: some View {
         Form {
@@ -263,50 +216,31 @@ private struct HistoryPane: View {
                 }
             }
 
-            Section("Auto Backup") {
-                Toggle("Enable auto backup", isOn: $autoBackupEnabled)
-
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Folder")
+            Section("Data") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Reset Local Data")
+                        Text("Delete all local clipboard history, pinboards, search index, and cached files, then restore default pinboards.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Text(settings.autoBackupFolder?.path ?? "Not selected")
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.secondary)
-                    Button("Choose…") { chooseFolder() }
-                }
-
-                if autoBackupEnabled {
-                    Picker("Every", selection: $autoBackupIntervalHours) {
-                        Text("1 hour").tag(1)
-                        Text("3 hours").tag(3)
-                        Text("6 hours").tag(6)
-                        Text("12 hours").tag(12)
-                        Text("24 hours").tag(24)
+                    Button("Reset Local Data…", role: .destructive) {
+                        showResetConfirm = true
                     }
-                    .pickerStyle(.menu)
-
-                    Picker("Keep last", selection: $autoBackupKeepCount) {
-                        Text("3 copies").tag(3)
-                        Text("7 copies").tag(7)
-                        Text("14 copies").tag(14)
-                        Text("30 copies").tag(30)
-                    }
-                    .pickerStyle(.menu)
-
-                    HStack {
-                        Button("Backup Now") { backupNow() }
-                            .disabled(settings.autoBackupFolder == nil)
-                        Spacer()
-                        if let last = settings.autoBackupLastAt {
-                            Text("Last: \(last.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
+                    .confirmationDialog(
+                        "Reset all local clipboard history and pinboards?",
+                        isPresented: $showResetConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Reset Local Data", role: .destructive) {
+                            resetLocalData()
                         }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This permanently deletes all local items, custom pinboards, and cached blobs. This action cannot be undone.")
                     }
                 }
-
-                Text("Tip: pick a folder inside OneDrive / iCloud Drive / Dropbox so your cloud client syncs the JSON to other machines. Then on the other Mac use Import Backup to restore.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -319,7 +253,7 @@ private struct HistoryPane: View {
         panel.nameFieldStringValue = "PasteClone-Backup-\(Date().formatted(.iso8601.year().month().day())).json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let data = try ImportExport.export(from: environment.context)
+            let data = try ImportExport.export(from: environment.store)
             try data.write(to: url)
             ioMessage = "Exported \(data.count) bytes"
         } catch {
@@ -334,35 +268,21 @@ private struct HistoryPane: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let data = try Data(contentsOf: url)
-            try ImportExport.import(data, into: environment.context)
+            let importedCount = try ImportExport.import(data, into: environment.store)
+            environment.hudViewModel.reloadPinboards()
             environment.hudViewModel.reload()
-            ioMessage = "Imported successfully"
+            ioMessage = "Imported \(importedCount) items successfully"
         } catch {
             ioMessage = "Import failed: \(error.localizedDescription)"
         }
     }
 
-    private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Choose"
-        panel.message = "Pick a folder. Files inside OneDrive / iCloud Drive / Dropbox will auto-sync to other machines."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        settings.setAutoBackupFolder(url)
-        ioMessage = "Backup folder set to \(url.path)"
-    }
-
-    private func backupNow() {
-        Task { @MainActor in
-            let result = await environment.autoBackup.runBackupNow()
-            switch result {
-            case .success(let url):
-                ioMessage = "Backed up to \(url.lastPathComponent)"
-            case .failure(let err):
-                ioMessage = "Backup failed: \(err.localizedDescription)"
-            }
+    private func resetLocalData() {
+        do {
+            try environment.resetAllLocalData()
+            ioMessage = "Local data reset to defaults"
+        } catch {
+            ioMessage = "Reset failed: \(error.localizedDescription)"
         }
     }
 }
@@ -431,35 +351,75 @@ private struct PrivacyPane: View {
 private struct PinboardsPane: View {
     var environment: AppEnvironment
     @State private var name = ""
+    @State private var isNewPrivate = false
+    @State private var pinboards: [Pinboard] = []
+    @State private var errorMessage: String?
 
     var body: some View {
         Form {
             Section {
                 HStack {
                     TextField("Pinboard name", text: $name)
+                    Toggle("Private", isOn: $isNewPrivate)
+                        .toggleStyle(.checkbox)
                     Button("Add") {
                         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
-                        let board = Pinboard(name: trimmed,
-                                              sortOrder: environment.hudViewModel.pinboards.count,
-                                              symbolName: "pin")
-                        environment.context.insert(board)
-                        try? environment.context.save()
-                        environment.hudViewModel.reloadPinboards()
-                        name = ""
+                        do {
+                            _ = try environment.store.createPinboard(
+                                name: trimmed,
+                                symbolName: "pin",
+                                colorToken: nil,
+                                isPrivate: isNewPrivate
+                            )
+                            environment.hudViewModel.reloadPinboards()
+                            refreshPinboards()
+                            name = ""
+                            isNewPrivate = false
+                            errorMessage = nil
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
                     }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
             }
             Section("Pinboards") {
-                ForEach(environment.hudViewModel.pinboards) { board in
-                    HStack {
+                ForEach(pinboards) { board in
+                    HStack(spacing: 10) {
                         Image(systemName: board.symbolName)
                         Text(board.name)
+                        if board.isPrivate {
+                            Image(systemName: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
+                        Toggle(
+                            "Private",
+                            isOn: Binding(
+                                get: { board.isPrivate },
+                                set: { newValue in
+                                    try? environment.store.setPinboardPrivate(id: board.id, isPrivate: newValue)
+                                    environment.hudViewModel.reloadPinboards()
+                                    environment.hudViewModel.reload()
+                                    refreshPinboards()
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .help("Blur card previews for items in this pinboard")
                         Button(role: .destructive) {
-                            environment.context.delete(board)
-                            try? environment.context.save()
+                            try? environment.store.deletePinboard(id: board.id)
                             environment.hudViewModel.reloadPinboards()
+                            environment.hudViewModel.reload()
+                            refreshPinboards()
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -470,6 +430,16 @@ private struct PinboardsPane: View {
         }
         .formStyle(.grouped)
         .padding()
+        .onAppear {
+            refreshPinboards()
+        }
+        .onChange(of: environment.hudViewModel.pinboards) { _, newValue in
+            pinboards = newValue
+        }
+    }
+
+    private func refreshPinboards() {
+        pinboards = environment.store.fetchPinboards()
     }
 }
 

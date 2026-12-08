@@ -6,6 +6,7 @@ enum PreviewMode: Hashable { case card, full }
 
 private struct PreviewTaskKey: Hashable {
     let id: UUID
+    let revision: Int
     let mode: PreviewMode
 }
 
@@ -16,11 +17,12 @@ private struct SendableBox<Value>: @unchecked Sendable {
 struct PreviewRenderer: View {
     let item: ClipboardItem
     let mode: PreviewMode
+    var store: LocalStore = .shared
 
     var body: some View {
         switch item.primaryKind {
         case .image:
-            ImagePreview(item: item, mode: mode)
+            ImagePreview(item: item, mode: mode, store: store)
         case .file:
             FilePreview(item: item, mode: mode)
         case .link:
@@ -28,7 +30,7 @@ struct PreviewRenderer: View {
         case .color:
             ColorPreview(item: item, mode: mode)
         case .richText, .html:
-            RichTextPreview(item: item, mode: mode)
+            RichTextPreview(item: item, mode: mode, store: store)
         case .text:
             TextPreview(item: item, mode: mode)
         }
@@ -64,13 +66,12 @@ private struct TextPreview: View {
                 .background(Color(white: 0.12))
             }
         }
-        .task(id: PreviewTaskKey(id: item.id, mode: mode)) {
+        .task(id: PreviewTaskKey(id: item.id, revision: item.revision, mode: mode)) {
             guard mode == .full else {
                 highlighted = nil
                 return
             }
             highlighted = nil
-            // 让出当前布局帧，先渲染轻量占位
             await Task.yield()
             guard !Task.isCancelled else { return }
 
@@ -121,6 +122,7 @@ private struct CodeView: NSViewRepresentable {
 private struct RichTextPreview: View {
     let item: ClipboardItem
     let mode: PreviewMode
+    let store: LocalStore
     @State private var attributed: NSAttributedString?
 
     var body: some View {
@@ -135,16 +137,20 @@ private struct RichTextPreview: View {
                     .padding(8)
             }
         }
-        .task(id: item.id) {
+        .task(id: PreviewTaskKey(id: item.id, revision: item.revision, mode: mode)) {
             attributed = nil
-            if let rtf = item.rtfData {
+            if let rtfHash = item.rtfHash {
                 let box = await Task.detached(priority: .userInitiated) {
-                    SendableBox(value: NSAttributedString(rtf: rtf, documentAttributes: nil))
+                    guard let rtf = store.blobData(for: rtfHash) else {
+                        return SendableBox<NSAttributedString?>(value: nil)
+                    }
+                    let attr = NSAttributedString(rtf: rtf, documentAttributes: nil)
+                        ?? NSAttributedString(rtfd: rtf, documentAttributes: nil)
+                    return SendableBox(value: attr)
                 }.value
                 guard !Task.isCancelled else { return }
                 attributed = box.value
-            } else if let html = item.htmlData {
-                // NSAttributedString(html:) 内部走 WebKit，需在主线程执行；yield 让出当前帧
+            } else if let htmlHash = item.htmlHash, let html = store.blobData(for: htmlHash) {
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 attributed = NSAttributedString(
@@ -177,22 +183,23 @@ private struct AttributedTextView: NSViewRepresentable {
 private struct ImagePreview: View {
     let item: ClipboardItem
     let mode: PreviewMode
+    let store: LocalStore
     @State private var loadedImage: NSImage?
     @State private var didAttemptLoad = false
 
     var body: some View {
         Group {
             if mode == .card,
-               let thumbData = item.thumbnailData,
+               let thumbData = store.blobData(for: item.thumbnailHash),
                let thumbImage = ThumbnailGenerator.nsImage(from: thumbData) {
                 imageView(thumbImage)
             } else if let loadedImage {
                 imageView(loadedImage)
             } else if mode == .full,
-                      let thumbData = item.thumbnailData,
+                      let thumbData = store.blobData(for: item.thumbnailHash),
                       let thumbImage = ThumbnailGenerator.nsImage(from: thumbData) {
                 imageView(thumbImage)
-            } else if didAttemptLoad || (item.imageData == nil && item.imageFullData == nil) {
+            } else if didAttemptLoad || (item.thumbnailHash == nil && item.imageFullHash == nil) {
                 Text("(no image)")
             } else {
                 ProgressView()
@@ -200,23 +207,26 @@ private struct ImagePreview: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: PreviewTaskKey(id: item.id, mode: mode)) {
-            if mode == .card && item.thumbnailData != nil {
+        .task(id: PreviewTaskKey(id: item.id, revision: item.revision, mode: mode)) {
+            if mode == .card && item.thumbnailHash != nil {
                 loadedImage = nil
                 didAttemptLoad = false
                 return
             }
             loadedImage = nil
             didAttemptLoad = false
-            let data = mode == .full
-                ? (item.imageFullData ?? item.imageData)
-                : (item.imageData ?? item.imageFullData)
-            guard let data else {
+            let hash = mode == .full
+                ? (item.imageFullHash ?? item.thumbnailHash)
+                : (item.thumbnailHash ?? item.imageFullHash)
+            guard let hash else {
                 didAttemptLoad = true
                 return
             }
             let box = await Task.detached(priority: .userInitiated) {
-                SendableBox(value: NSImage(data: data))
+                guard let data = store.blobData(for: hash) else {
+                    return SendableBox<NSImage?>(value: nil)
+                }
+                return SendableBox(value: NSImage(data: data))
             }.value
             guard !Task.isCancelled else { return }
             loadedImage = box.value
@@ -266,7 +276,7 @@ private struct FilePreview: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: item.id) {
+        .task(id: PreviewTaskKey(id: item.id, revision: item.revision, mode: mode)) {
             resolvedFiles = []
             didLoad = false
             let bookmarks = item.fileBookmarks

@@ -224,6 +224,7 @@ final class PasteboardReader: PasteboardReading {
 
         // 超大剪贴板跳过整树序列化，避免主存翻倍；粘贴仍可用 typed 字段回写。
         let rawSerialized: Data?
+        let rawUTITypes: [String]
         let rawBytes = draft.rawPasteboardItems.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } }
         if !draft.rawPasteboardItems.isEmpty, rawBytes <= maxRawTotalBytes {
             rawSerialized = try? PropertyListSerialization.data(
@@ -231,8 +232,21 @@ final class PasteboardReader: PasteboardReading {
                 format: .binary,
                 options: 0
             )
+            if rawSerialized != nil {
+                var seen = Set<String>()
+                var types: [String] = []
+                for dict in draft.rawPasteboardItems {
+                    for key in dict.keys.sorted() where seen.insert(key).inserted {
+                        types.append(key)
+                    }
+                }
+                rawUTITypes = types
+            } else {
+                rawUTITypes = []
+            }
         } else {
             rawSerialized = nil
+            rawUTITypes = []
         }
 
         return PasteboardSnapshot(
@@ -252,7 +266,8 @@ final class PasteboardReader: PasteboardReading {
             webURL: draft.webURL,
             colorHex: draft.colorHex,
             contentHash: hash,
-            rawPasteboardItems: rawSerialized
+            rawPasteboardItems: rawSerialized,
+            rawUTITypes: rawUTITypes
         )
     }
 

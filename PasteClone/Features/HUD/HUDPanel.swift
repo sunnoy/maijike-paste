@@ -1,6 +1,8 @@
 import AppKit
 
 final class HUDPanel: NSPanel {
+    var scrollHandler: ((NSEvent) -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -41,6 +43,8 @@ final class HUDPanel: NSPanel {
 
 /// 透明窗口的 contentView：bounds 内 hitTest 绝不为 nil，避免点击穿透到下层 app。
 final class HUDHitAbsorbingView: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard bounds.contains(point) else { return nil }
         return super.hitTest(point) ?? self

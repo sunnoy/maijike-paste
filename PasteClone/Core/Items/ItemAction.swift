@@ -89,7 +89,7 @@ struct ItemMenuBuilder {
         sections.append(.init(items: primary))
 
         // Section 2: pin / unpin
-        if item.pinboard == nil {
+        if item.pinboardID == nil {
             let pinTargets = pinboards.map { ItemAction.pin($0) }
             if !pinTargets.isEmpty { sections.append(.init(items: pinTargets)) }
         } else {
@@ -98,7 +98,7 @@ struct ItemMenuBuilder {
 
         // Section 3: edit / rename / duplicate
         var edit: [ItemAction] = []
-        if item.primaryKind == .text || item.primaryKind == .richText || item.primaryKind == .html {
+        if item.primaryKind == .text || item.primaryKind == .richText || item.primaryKind == .html || item.primaryKind == .link {
             edit.append(.edit)
         }
         edit.append(.rename)

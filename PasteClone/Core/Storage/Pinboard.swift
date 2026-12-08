@@ -1,52 +1,35 @@
 import Foundation
-import SwiftData
 
-@Model
-final class Pinboard {
-    var id: UUID = UUID()
-    var name: String = ""
-    var sortOrder: Int = 0
-    var symbolName: String = "pin"
-
-    @Attribute(.externalStorage) var shareData: Data?
-    var roleRaw: String?
-    var shareRecordName: String?
-    var shareZoneName: String?
-
-    @Relationship(deleteRule: .nullify, inverse: \ClipboardItem.pinboard)
-    var items: [ClipboardItem]?
+struct Pinboard: Identifiable, Hashable, Codable, Sendable {
+    let id: UUID
+    var name: String
+    var sortOrder: Int
+    var symbolName: String
+    var colorToken: String?
+    var isPrivate: Bool
+    var createdAt: Date
 
     init(
         id: UUID = UUID(),
         name: String,
         sortOrder: Int = 0,
         symbolName: String = "pin",
-        shareData: Data? = nil,
-        roleRaw: String? = nil,
-        shareRecordName: String? = nil,
-        shareZoneName: String? = nil
+        colorToken: String? = nil,
+        isPrivate: Bool = false,
+        createdAt: Date = .now
     ) {
         self.id = id
         self.name = name
         self.sortOrder = sortOrder
         self.symbolName = symbolName
-        self.shareData = shareData
-        self.roleRaw = roleRaw
-        self.shareRecordName = shareRecordName
-        self.shareZoneName = shareZoneName
-        self.items = []
+        self.colorToken = colorToken
+        self.isPrivate = isPrivate
+        self.createdAt = createdAt
     }
 
-    var role: PinboardRole? {
-        get { roleRaw.flatMap(PinboardRole.init(rawValue:)) }
-        set { roleRaw = newValue?.rawValue }
-    }
-
-    var isShared: Bool { shareData != nil }
-
-    static let defaultSeed: [(name: String, symbol: String)] = [
-        ("mima", "key"),
-        ("暂存", "tray"),
-        ("常用", "star"),
+    static let defaultSeed: [(name: String, symbol: String, colorToken: String, isPrivate: Bool)] = [
+        ("mima", "key", "gray", true),
+        ("暂存", "tray", "green", false),
+        ("常用", "star", "red", false),
     ]
 }

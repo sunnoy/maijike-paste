@@ -45,4 +45,8 @@ enum BookmarkResolver {
     static func invalidate(_ bookmark: Data) {
         cache.removeObject(forKey: bookmark as NSData)
     }
+
+    static func clearCache() {
+        cache.removeAllObjects()
+    }
 }

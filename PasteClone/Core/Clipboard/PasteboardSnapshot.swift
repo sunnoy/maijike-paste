@@ -18,8 +18,50 @@ struct PasteboardSnapshot: Sendable {
     let webURL: URL?
     let colorHex: String?
     let contentHash: String
-    /// Binary plist of `[NSPasteboardItem]` for lossless paste-back (mirrors `ZRAWPASTEBOARDITEMS`).
+    /// Binary plist of `[NSPasteboardItem]` for lossless paste-back.
     let rawPasteboardItems: Data?
+    /// Ordered unique UTI strings present in `rawPasteboardItems` for zero-IO lazy pasteboard declaration.
+    let rawUTITypes: [String]
+
+    init(
+        capturedAt: Date,
+        sourceBundleID: String?,
+        sourceAppName: String?,
+        kinds: Set<ClipboardKind>,
+        plainText: String?,
+        rtfData: Data?,
+        htmlData: Data?,
+        imageData: Data?,
+        imageFullData: Data?,
+        imageText: String?,
+        imagePixelWidth: Int,
+        imagePixelHeight: Int,
+        fileURLs: [URL],
+        webURL: URL?,
+        colorHex: String?,
+        contentHash: String,
+        rawPasteboardItems: Data?,
+        rawUTITypes: [String] = []
+    ) {
+        self.capturedAt = capturedAt
+        self.sourceBundleID = sourceBundleID
+        self.sourceAppName = sourceAppName
+        self.kinds = kinds
+        self.plainText = plainText
+        self.rtfData = rtfData
+        self.htmlData = htmlData
+        self.imageData = imageData
+        self.imageFullData = imageFullData
+        self.imageText = imageText
+        self.imagePixelWidth = imagePixelWidth
+        self.imagePixelHeight = imagePixelHeight
+        self.fileURLs = fileURLs
+        self.webURL = webURL
+        self.colorHex = colorHex
+        self.contentHash = contentHash
+        self.rawPasteboardItems = rawPasteboardItems
+        self.rawUTITypes = rawUTITypes
+    }
 
     var preview: String {
         if let plainText, !plainText.isEmpty {

@@ -16,7 +16,7 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
         }
     }
 
-    func show(item: ClipboardItem) {
+    func show(item: ClipboardItem, store: LocalStore = .shared) {
         cleanupTempFiles()
         previewItems.removeAll()
 
@@ -29,10 +29,21 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
         }
 
         if previewItems.isEmpty {
-            // 把内容物化成临时文件再交给 QLPreviewPanel
-            if let png = item.imageFullData ?? item.imageData {
+            if let imageData = store.blobData(for: item.imageFullHash ?? item.thumbnailHash) {
                 let url = tmp.appendingPathComponent("pasteclone-preview-\(item.id).png")
-                if (try? png.write(to: url)) != nil {
+                if (try? imageData.write(to: url)) != nil {
+                    tempFileURLs.append(url)
+                    previewItems.append(url as NSURL)
+                }
+            } else if let rtfData = store.blobData(for: item.rtfHash) {
+                let url = tmp.appendingPathComponent("pasteclone-preview-\(item.id).rtf")
+                if (try? rtfData.write(to: url)) != nil {
+                    tempFileURLs.append(url)
+                    previewItems.append(url as NSURL)
+                }
+            } else if let htmlData = store.blobData(for: item.htmlHash) {
+                let url = tmp.appendingPathComponent("pasteclone-preview-\(item.id).html")
+                if (try? htmlData.write(to: url)) != nil {
                     tempFileURLs.append(url)
                     previewItems.append(url as NSURL)
                 }
@@ -90,7 +101,6 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
     }
 
     nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        // 从 nonisolated 上下文里取 MainActor 隔离的 [NSURL] —— 用 unsafe transfer。
         let url: NSURL? = MainActor.assumeIsolated {
             guard previewItems.indices.contains(index) else { return nil }
             return previewItems[index]

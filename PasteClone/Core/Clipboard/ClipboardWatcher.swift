@@ -1,56 +1,112 @@
 import AppKit
 import Combine
 import Foundation
-import SwiftData
+
+enum WatcherPollingTier: Equatable, Sendable {
+    case suspended     // screen asleep or locked -> timer invalidated (0 wakeups)
+    case stackActive   // PasteStack.isActive == true -> interval 0.15s, tolerance 0.03s
+    case active        // recent clipboard change (<idleTimeout) or HUD visible -> interval 0.35s, tolerance 0.08s
+    case idle          // >=idleTimeout without changeCount change & HUD closed & stack off -> interval 1.8s, tolerance 0.45s
+
+    var pollInterval: TimeInterval {
+        switch self {
+        case .suspended: return 0
+        case .stackActive: return 0.15
+        case .active: return 0.35
+        case .idle: return 1.8
+        }
+    }
+
+    var timerTolerance: TimeInterval {
+        switch self {
+        case .suspended: return 0
+        case .stackActive: return 0.03
+        case .active: return 0.08
+        case .idle: return 0.45
+        }
+    }
+}
 
 @MainActor
 final class ClipboardWatcher: ObservableObject {
-    private let reader: PasteboardReading
-    private let context: ModelContext
+    private let reader: any PasteboardReading
+    private let store: LocalStore
     private let excludes: ExcludeRuleStore
     private let privacy: PrivacySettings
     private let pasteboard: NSPasteboard
+    private let nowProvider: () -> Date
+    private let idleTimeout: TimeInterval
+
     private var lastChangeCount: Int
+    private var lastActivityAt: Date
     private var timer: Timer?
+    private var isStarted: Bool = false
     private var suspendCount: Int = 0
     private var isPasting: Bool { suspendCount > 0 }
-    /// 后台 enrich 期间的新 changeCount 不丢弃，而是标记 pendingIngest，完成后立刻补读。
     private var isIngesting: Bool = false
     private var pendingIngest: Bool = false
 
-    /// Paste Stack interceptor; when set, new clips are routed into the stack
-    /// instead of (or in addition to) entering history.
+    private var isScreenAsleep: Bool = false
+    private var isScreenLocked: Bool = false
+
+    nonisolated(unsafe) private var workspaceObservers: [any NSObjectProtocol] = []
+    nonisolated(unsafe) private var distributedObservers: [any NSObjectProtocol] = []
+
+    /// Paste Stack interceptor; when set, new clips are routed into the stack.
     var stackHandler: ((ClipboardItem) -> Void)?
+    var isStackActiveProvider: (() -> Bool)?
+    var isHUDVisibleProvider: (() -> Bool)?
 
     @Published private(set) var pauseState: PauseState = .running
+    @Published private(set) var pollingTier: WatcherPollingTier = .active
+
+    var currentPollInterval: TimeInterval { pollingTier.pollInterval }
+    var currentTimerTolerance: TimeInterval { pollingTier.timerTolerance }
+    var isTimerScheduled: Bool { timer?.isValid == true }
 
     init(
-        reader: PasteboardReading = PasteboardReader(),
-        context: ModelContext,
+        reader: any PasteboardReading = PasteboardReader(),
+        store: LocalStore = .shared,
         excludes: ExcludeRuleStore,
         privacy: PrivacySettings = .shared,
-        pasteboard: NSPasteboard = .general
+        pasteboard: NSPasteboard = .general,
+        nowProvider: @escaping () -> Date = Date.init,
+        idleTimeout: TimeInterval = 30
     ) {
         self.reader = reader
-        self.context = context
+        self.store = store
         self.excludes = excludes
         self.privacy = privacy
         self.pasteboard = pasteboard
+        self.nowProvider = nowProvider
+        self.idleTimeout = idleTimeout
         self.lastChangeCount = pasteboard.changeCount
+        self.lastActivityAt = nowProvider()
+    }
+
+    deinit {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers {
+            distCenter.removeObserver(observer)
+        }
     }
 
     func start() {
         stop()
-        let t = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        isStarted = true
+        installPowerAndLockObservers()
+        evaluatePollingTier()
+        scheduleTimerIfNeeded(for: pollingTier)
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        isStarted = false
+        invalidateTimer()
+        removePowerAndLockObservers()
     }
 
     func suspend() {
@@ -73,7 +129,7 @@ final class ClipboardWatcher: ObservableObject {
         case .indefinite:
             pauseState = .paused(until: nil)
         case .timed(let seconds):
-            let until = Date().addingTimeInterval(seconds)
+            let until = nowProvider().addingTimeInterval(seconds)
             pauseState = .paused(until: until)
         }
     }
@@ -84,9 +140,10 @@ final class ClipboardWatcher: ObservableObject {
 
     var isPaused: Bool {
         switch pauseState {
-        case .running: return false
+        case .running:
+            return false
         case .paused(let until):
-            if let until, until <= .now {
+            if let until, until <= nowProvider() {
                 pauseState = .running
                 return false
             }
@@ -94,17 +151,175 @@ final class ClipboardWatcher: ObservableObject {
         }
     }
 
-    // MARK: - Poll
+    // MARK: - Adaptive Power-Saving State Machine
+
+    func handleScreenSleep() {
+        isScreenAsleep = true
+        evaluatePollingTier()
+    }
+
+    func handleScreenWake() {
+        isScreenAsleep = false
+        evaluatePollingTier()
+        if !isScreenLocked && !isPasting {
+            pollOnce()
+        }
+    }
+
+    func handleScreenLock() {
+        isScreenLocked = true
+        evaluatePollingTier()
+    }
+
+    func handleScreenUnlock() {
+        isScreenLocked = false
+        evaluatePollingTier()
+        if !isScreenAsleep && !isPasting {
+            pollOnce()
+        }
+    }
+
+    @discardableResult
+    func evaluatePollingTier(
+        now: Date? = nil,
+        isStackActive: Bool? = nil,
+        isHUDVisible: Bool? = nil
+    ) -> WatcherPollingTier {
+        let currentTime = now ?? nowProvider()
+        let stackActive = isStackActive ?? isStackActiveProvider?() ?? false
+        let hudVisible = isHUDVisible ?? isHUDVisibleProvider?() ?? false
+
+        let nextTier: WatcherPollingTier
+        if isScreenAsleep || isScreenLocked {
+            nextTier = .suspended
+        } else if stackActive {
+            nextTier = .stackActive
+        } else if hudVisible || currentTime.timeIntervalSince(lastActivityAt) < idleTimeout {
+            nextTier = .active
+        } else {
+            nextTier = .idle
+        }
+
+        if nextTier != pollingTier {
+            pollingTier = nextTier
+            if isStarted {
+                scheduleTimerIfNeeded(for: nextTier)
+            }
+        } else if isStarted {
+            // Ensure timer presence matches suspended/active state.
+            if nextTier == .suspended && isTimerScheduled {
+                invalidateTimer()
+            } else if nextTier != .suspended && !isTimerScheduled {
+                scheduleTimerIfNeeded(for: nextTier)
+            }
+        }
+        return pollingTier
+    }
+
+    private func scheduleTimerIfNeeded(for tier: WatcherPollingTier) {
+        invalidateTimer()
+        guard tier != .suspended else { return }
+        let interval = tier.pollInterval
+        guard interval > 0 else { return }
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        t.tolerance = tier.timerTolerance
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func invalidateTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func installPowerAndLockObservers() {
+        removePowerAndLockObservers()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleScreenSleep() }
+            }
+        )
+        workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleScreenWake() }
+            }
+        )
+
+        let distCenter = DistributedNotificationCenter.default()
+        distributedObservers.append(
+            distCenter.addObserver(
+                forName: NSNotification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleScreenLock() }
+            }
+        )
+        distributedObservers.append(
+            distCenter.addObserver(
+                forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleScreenUnlock() }
+            }
+        )
+    }
+
+    private func removePowerAndLockObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers {
+            distCenter.removeObserver(observer)
+        }
+        distributedObservers.removeAll()
+    }
+
+    // MARK: - Poll & Ingest
 
     private func tick() {
         _ = isPaused
         guard !isPasting else { return }
-        pollOnce()
+        evaluatePollingTier()
+        guard pollingTier != .suspended else { return }
+        pollOnce(synchronousCommit: false)
     }
 
-    func pollOnce() {
+    func pollOnce(synchronousCommit: Bool = false) {
         let current = pasteboard.changeCount
-        guard current != lastChangeCount else { return }
+        let hasChange = current != lastChangeCount
+
+        if synchronousCommit {
+            // If neither changeCount changed nor an async ingest is still in flight, nothing to flush.
+            guard hasChange || isIngesting else { return }
+            lastChangeCount = current
+            lastActivityAt = nowProvider()
+            evaluatePollingTier()
+            if isPaused { return }
+            ingestSynchronously()
+            return
+        }
+
+        guard hasChange else { return }
+        lastActivityAt = nowProvider()
+        evaluatePollingTier()
+
         if isIngesting {
             pendingIngest = true
             return
@@ -112,6 +327,20 @@ final class ClipboardWatcher: ObservableObject {
         lastChangeCount = current
         if isPaused { return }
         ingest()
+    }
+
+    private func ingestSynchronously() {
+        let hints = PasteboardHints(pasteboard: pasteboard)
+        if privacy.ignoreTransient && (hints.isTransient || hints.isAutoGenerated) { return }
+        if privacy.ignoreConfidential && hints.isConcealed { return }
+
+        guard let draft = reader.captureDraft(from: pasteboard, hints: hints) else { return }
+        if let bundle = draft.sourceBundleID, excludes.contains(bundle) { return }
+
+        let signpost = HUDSignpost.begin(.captureIngest)
+        let snapshot = PasteboardReader.enrich(draft)
+        commit(snapshot)
+        HUDSignpost.end(.captureIngest, signpost)
     }
 
     private func ingest() {
@@ -149,70 +378,35 @@ final class ClipboardWatcher: ObservableObject {
     }
 
     private func commit(_ snapshot: PasteboardSnapshot) {
-        let hash = snapshot.contentHash
-        let descriptor = FetchDescriptor<ClipboardItem>(
-            predicate: #Predicate { $0.contentHash == hash }
-        )
-        if let existing = try? context.fetch(descriptor).first {
-            existing.lastUsedAt = .now
-            if existing.imagePixelWidth == 0, snapshot.imagePixelWidth > 0 {
-                existing.imagePixelWidth = snapshot.imagePixelWidth
-                existing.imagePixelHeight = snapshot.imagePixelHeight
-            }
-            try? context.save()
-            stackHandler?(existing)
-            return
-        }
+        guard let result = try? store.upsertCapture(snapshot) else { return }
+        let item = result.item
 
-        let item = ClipboardItem(
-            sourceBundleID: snapshot.sourceBundleID,
-            sourceAppName: snapshot.sourceAppName,
-            kinds: snapshot.kinds,
-            preview: snapshot.preview,
-            plainText: snapshot.plainText,
-            rtfData: snapshot.rtfData,
-            htmlData: snapshot.htmlData,
-            imageData: snapshot.imageData,
-            imageFullData: snapshot.imageFullData,
-            // enrich 已把 HEIC 缩略图放进 imageData；再拷一份到 thumbnailData 供 HUD 专用路径。
-            thumbnailData: snapshot.imageData,
-            imagePixelWidth: snapshot.imagePixelWidth,
-            imagePixelHeight: snapshot.imagePixelHeight,
-            imageText: nil,
-            rawPasteboardItems: snapshot.rawPasteboardItems,
-            fileBookmarks: snapshot.fileURLs.compactMap { try? $0.bookmarkData() },
-            webURLString: snapshot.webURL?.absoluteString,
-            colorHex: snapshot.colorHex,
-            contentHash: snapshot.contentHash,
-            device: SharedModelContainer.ensureCurrentDevice(context: context)
-        )
-        context.insert(item)
-        try? context.save()
-        SearchIndex.shared.upsert(item: item)
-        VocabularySuggester.shared.record(
-            [item.preview, item.plainText, item.sourceAppName]
-                .compactMap { $0 }
-                .joined(separator: " ")
-        )
+        if store === LocalStore.shared {
+            VocabularySuggester.shared.record(
+                [item.preview, item.plainText, item.sourceAppName]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
+            )
+        }
         stackHandler?(item)
-        NotificationCenter.default.post(name: .clipboardItemCaptured, object: nil)
+        NotificationCenter.default.post(name: .clipboardItemCaptured, object: item.id)
 
         // OCR 完全离开捕获关键路径；完成后回写并刷新 FTS。
-        if snapshot.kinds.contains(.image), let png = snapshot.imageFullData ?? snapshot.imageData {
+        if result.inserted,
+           snapshot.kinds.contains(.image),
+           let png = snapshot.imageFullData ?? snapshot.imageData {
             let itemID = item.id
+            let targetStore = self.store
             Task { [weak self] in
                 let text = await Task.detached(priority: .utility) {
                     PasteboardReader.recognizeText(in: png)
                 }.value
                 guard let text else { return }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    let desc = FetchDescriptor<ClipboardItem>(predicate: #Predicate { $0.id == itemID })
-                    guard let live = try? self.context.fetch(desc).first else { return }
-                    live.imageText = text
-                    try? self.context.save()
-                    SearchIndex.shared.upsert(item: live)
-                    VocabularySuggester.shared.record(text)
+                await MainActor.run {
+                    try? targetStore.updateOCRText(id: itemID, text: text)
+                    if self != nil, targetStore === LocalStore.shared {
+                        VocabularySuggester.shared.record(text)
+                    }
                 }
             }
         }

@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.2</string>
+	<string>0.1.30</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>31</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSMinimumSystemVersion</key>
@@ -34,5 +34,28 @@
 	<string>PasteClone monitors the clipboard to build a searchable history.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>PasteClone Clipboard Item Identifier</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.research.pasteclone.item-id</string>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>PasteClone Pinboard Identifier</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.research.pasteclone.pinboard-id</string>
+		</dict>
+	</array>
 </dict>
 </plist>

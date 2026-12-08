@@ -1,6 +1,6 @@
 import Foundation
 
-enum SearchDateFilter: String, CaseIterable, Identifiable {
+enum SearchDateFilter: String, CaseIterable, Identifiable, Sendable {
     case today
     case yesterday
     case last7Days
@@ -34,10 +34,10 @@ enum SearchDateFilter: String, CaseIterable, Identifiable {
     }
 }
 
-struct SearchQuery: Equatable {
+struct SearchQuery: Equatable, Sendable {
     var text: String = ""
     var kinds: Set<ClipboardKind> = []
-    var pinboardID: UUID? = nil
+    var pinboardIDs: Set<UUID> = []
     var favoritesOnly: Bool = false
     var sourceBundleID: String? = nil
     var dateFilter: SearchDateFilter? = nil
@@ -45,7 +45,7 @@ struct SearchQuery: Equatable {
     var isEmpty: Bool {
         text.isEmpty
         && kinds.isEmpty
-        && pinboardID == nil
+        && pinboardIDs.isEmpty
         && !favoritesOnly
         && sourceBundleID == nil
         && dateFilter == nil
@@ -53,9 +53,30 @@ struct SearchQuery: Equatable {
 
     var activeFilterCount: Int {
         kinds.count
-        + (pinboardID == nil ? 0 : 1)
+        + pinboardIDs.count
         + (favoritesOnly ? 1 : 0)
         + (sourceBundleID == nil ? 0 : 1)
         + (dateFilter == nil ? 0 : 1)
     }
+}
+
+struct SearchResultItem: Identifiable, Hashable, Sendable {
+    let item: ClipboardItem
+    let snippet: String?
+    let matchedTerms: [String]
+    var id: UUID { item.id }
+}
+
+struct SearchHint: Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    let token: String
+    let symbol: String
+}
+
+struct SearchSourceApp: Identifiable, Hashable, Sendable {
+    let bundleID: String
+    let name: String
+
+    var id: String { bundleID }
 }
