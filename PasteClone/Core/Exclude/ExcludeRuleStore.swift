@@ -4,6 +4,7 @@ import Combine
 @MainActor
 final class ExcludeRuleStore: ObservableObject {
     private let storageKey = "excludedBundleIDs"
+    private let defaults: UserDefaults
     @Published private(set) var bundleIDs: Set<String>
 
     static let defaultExcludes: Set<String> = [
@@ -13,23 +14,18 @@ final class ExcludeRuleStore: ObservableObject {
         "com.lastpass.LastPass",
         "com.lastpass.lastpassmacdesktop",
         "com.apple.keychainaccess",
+        "com.apple.Passwords",
         "com.bitwarden.desktop",
         "com.dashlane.dashlanephonefinal",
     ]
 
     init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         if let stored = defaults.array(forKey: storageKey) as? [String] {
-            // 已存在 → 合并 defaultExcludes，确保新版本补的密码管理器也在排除清单里。
-            // 用户主动删除某条仍然生效（因为我们只 union，不强制保留）—— 但首次启动后用户
-            // 没删过任何东西时，新增的 default 项会被静默补进去。
-            var merged = Set(stored)
-            let beforeCount = merged.count
-            merged.formUnion(Self.defaultExcludes)
-            self.bundleIDs = merged
-            if merged.count != beforeCount {
-                defaults.set(Array(merged), forKey: storageKey)
-            }
+            // Respect user's saved list (including explicit removals of default apps).
+            self.bundleIDs = Set(stored)
         } else {
+            // First launch only: seed default password-manager exclusions.
             self.bundleIDs = Self.defaultExcludes
             defaults.set(Array(Self.defaultExcludes), forKey: storageKey)
         }
@@ -52,6 +48,6 @@ final class ExcludeRuleStore: ObservableObject {
     }
 
     private func persist() {
-        UserDefaults.standard.set(Array(bundleIDs), forKey: storageKey)
+        defaults.set(Array(bundleIDs), forKey: storageKey)
     }
 }

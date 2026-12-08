@@ -24,8 +24,9 @@ struct PasteboardDraft: Sendable {
     let kinds: Set<ClipboardKind>
     let plainText: String?
     let rtfData: Data?
+    let isRTFD: Bool
     let htmlData: Data?
-    /// 剪贴板原始 TIFF/PNG（尚未转码）
+    /// 剪贴板原始 PNG/TIFF（尚未转码）
     let rawImageData: Data?
     let fileURLs: [URL]
     let webURL: URL?
@@ -36,53 +37,104 @@ struct PasteboardDraft: Sendable {
 }
 
 final class PasteboardReader: PasteboardReading {
+    private static let maxRawPerUTIBytes = 4 * 1024 * 1024
+    private static let maxRawTotalBytes = 8 * 1024 * 1024
+    private static let maxURLScanLength = 2048
+    private static let urlDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
+    private static let promisedFileUTIs: Set<String> = [
+        "com.apple.pasteboard.promised-file-url",
+        "com.apple.pasteboard.promised-file-content-type",
+        "com.apple.NSFilePromiseItemMetaData"
+    ]
+    private static let rtfdMagic = Data("rtfd".utf8)
+    private static let rtfMagic = Data("{\\rtf".utf8)
+
+    static func isRTFDData(_ data: Data) -> Bool {
+        data.starts(with: rtfdMagic) && !data.starts(with: rtfMagic)
+    }
+
     func captureDraft(from pasteboard: NSPasteboard, hints: PasteboardHints) -> PasteboardDraft? {
-        guard pasteboard.pasteboardItems?.isEmpty == false else { return nil }
+        guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return nil }
+
+        // Cache already-read bytes per NSPasteboardItem so copyRawItems doesn't double-read
+        // the pasteboard (which can trigger expensive IPC / lazy rendering twice on main thread).
+        var readCache: [ObjectIdentifier: [NSPasteboard.PasteboardType: Data]] = [:]
+
+        func firstData(for type: NSPasteboard.PasteboardType) -> Data? {
+            for item in items where item.types.contains(type) {
+                let key = ObjectIdentifier(item)
+                if let cached = readCache[key]?[type] {
+                    return cached
+                }
+                if let data = item.data(forType: type) {
+                    readCache[key, default: [:]][type] = data
+                    return data
+                }
+            }
+            return nil
+        }
+
+        func firstString(for type: NSPasteboard.PasteboardType) -> String? {
+            guard let data = firstData(for: type) else { return nil }
+            return String(data: data, encoding: .utf8) ?? pasteboard.string(forType: type)
+        }
+
+        let allTypes = Set(items.flatMap(\.types))
 
         var kinds: Set<ClipboardKind> = []
         var plainText: String?
         var rtfData: Data?
+        var isRTFD = false
         var htmlData: Data?
         var rawImageData: Data?
         var fileURLs: [URL] = []
         var webURL: URL?
         var colorHex: String?
 
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            fileURLs = urls
-            kinds.insert(.file)
+        if allTypes.contains(.fileURL) || allTypes.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType")) {
+            if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+                fileURLs = urls
+                kinds.insert(.file)
+            }
         }
 
-        if let imageBytes = pasteboard.data(forType: .tiff) ?? pasteboard.data(forType: .png) {
+        // Check .png BEFORE .tiff to avoid 10x uncompressed TIFF + redundant PNG transcode.
+        if let imageBytes = firstData(for: .png) ?? firstData(for: .tiff) {
             rawImageData = imageBytes
             kinds.insert(.image)
         }
 
-        if let rtfd = pasteboard.data(forType: .rtfd) {
+        if let rtfd = firstData(for: .rtfd) {
             rtfData = rtfd
+            isRTFD = true
             kinds.insert(.richText)
-        } else if let rtf = pasteboard.data(forType: .rtf) {
+        } else if let rtf = firstData(for: .rtf) {
             rtfData = rtf
+            isRTFD = false
             kinds.insert(.richText)
         }
 
-        if let html = pasteboard.data(forType: .html) {
+        if let html = firstData(for: .html) {
             htmlData = html
             kinds.insert(.html)
         }
 
-        if let urlString = pasteboard.string(forType: .URL),
+        let stringValue = firstString(for: .string)
+
+        if let urlString = firstString(for: .URL),
            let url = URL(string: urlString),
            url.scheme?.hasPrefix("http") == true {
             webURL = url
             kinds.insert(.link)
-        } else if let str = pasteboard.string(forType: .string),
+        } else if let str = stringValue,
                   let detected = Self.detectURL(in: str) {
             webURL = detected
             kinds.insert(.link)
         }
 
-        if let str = pasteboard.string(forType: .string), !str.isEmpty {
+        if let str = stringValue, !str.isEmpty {
             plainText = str
             if kinds.isEmpty {
                 kinds.insert(.text)
@@ -91,7 +143,7 @@ final class PasteboardReader: PasteboardReading {
             }
         }
 
-        if let color = NSColor(from: pasteboard) {
+        if allTypes.contains(.color), let color = NSColor(from: pasteboard) {
             colorHex = color.usingColorSpace(.sRGB).map { Self.hexString(from: $0) }
             kinds.insert(.color)
         }
@@ -113,8 +165,8 @@ final class PasteboardReader: PasteboardReading {
             sourceAppName = frontmost?.localizedName
         }
 
-        // 主线程只浅拷贝各 UTI 的 Data；大图的 plist 打包放到后台。
-        let rawItems = Self.copyRawItems(pasteboard.pasteboardItems ?? [])
+        // 主线程只浅拷贝各 UTI 的 Data（复用已读缓存并设字节上限）；大图的 plist 打包放到后台。
+        let rawItems = Self.copyRawItems(items, cache: readCache)
 
         return PasteboardDraft(
             capturedAt: .now,
@@ -123,6 +175,7 @@ final class PasteboardReader: PasteboardReading {
             kinds: kinds,
             plainText: plainText,
             rtfData: rtfData,
+            isRTFD: isRTFD,
             htmlData: htmlData,
             rawImageData: rawImageData,
             fileURLs: fileURLs,
@@ -172,7 +225,7 @@ final class PasteboardReader: PasteboardReading {
         // 超大剪贴板跳过整树序列化，避免主存翻倍；粘贴仍可用 typed 字段回写。
         let rawSerialized: Data?
         let rawBytes = draft.rawPasteboardItems.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } }
-        if rawBytes <= 8 * 1024 * 1024 {
+        if !draft.rawPasteboardItems.isEmpty, rawBytes <= maxRawTotalBytes {
             rawSerialized = try? PropertyListSerialization.data(
                 fromPropertyList: draft.rawPasteboardItems,
                 format: .binary,
@@ -241,16 +294,47 @@ final class PasteboardReader: PasteboardReading {
         }
     }
 
-    private static func copyRawItems(_ items: [NSPasteboardItem]) -> [[String: Data]] {
-        items.compactMap { item -> [String: Data]? in
+    private static func copyRawItems(
+        _ items: [NSPasteboardItem],
+        cache: [ObjectIdentifier: [NSPasteboard.PasteboardType: Data]]
+    ) -> [[String: Data]] {
+        var totalBytes = 0
+        var result: [[String: Data]] = []
+        result.reserveCapacity(items.count)
+
+        for item in items {
+            let itemTypes = item.types
+            let hasPNG = itemTypes.contains(.png)
+            let itemCache = cache[ObjectIdentifier(item)]
             var dict: [String: Data] = [:]
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    dict[type.rawValue] = data
+
+            for type in itemTypes {
+                // Skip promised-file UTIs that can block the main thread materializing files.
+                if promisedFileUTIs.contains(type.rawValue) { continue }
+                // Skip redundant uncompressed TIFF when PNG is already offered on the same item.
+                if hasPNG && type == .tiff { continue }
+
+                let data: Data?
+                if let cached = itemCache?[type] {
+                    data = cached
+                } else {
+                    data = item.data(forType: type)
                 }
+                guard let data else { continue }
+                guard data.count <= maxRawPerUTIBytes else { continue }
+                if totalBytes + data.count > maxRawTotalBytes {
+                    // Exceeds total cap; drop raw archive cleanly so Paster falls back to typed fields.
+                    return []
+                }
+                totalBytes += data.count
+                dict[type.rawValue] = data
             }
-            return dict.isEmpty ? nil : dict
+
+            if !dict.isEmpty {
+                result.append(dict)
+            }
         }
+        return result
     }
 
     private static func pngData(from raw: Data) -> Data? {
@@ -277,17 +361,17 @@ final class PasteboardReader: PasteboardReading {
     }
 
     private static func detectURL(in text: String) -> URL? {
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        guard !text.isEmpty, text.utf16.count <= maxURLScanLength else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = detector?.firstMatch(in: text, options: [], range: range),
+        guard let match = urlDetector?.firstMatch(in: text, options: [], range: range),
               match.range == range else { return nil }
         return match.url
     }
 
     private static func hexString(from color: NSColor) -> String {
-        let r = Int((color.redComponent * 255).rounded())
-        let g = Int((color.greenComponent * 255).rounded())
-        let b = Int((color.blueComponent * 255).rounded())
+        let r = Int((min(max(color.redComponent, 0), 1) * 255).rounded())
+        let g = Int((min(max(color.greenComponent, 0), 1) * 255).rounded())
+        let b = Int((min(max(color.blueComponent, 0), 1) * 255).rounded())
         return String(format: "#%02X%02X%02X", r, g, b)
     }
 

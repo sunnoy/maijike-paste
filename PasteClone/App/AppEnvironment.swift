@@ -1,11 +1,15 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import SwiftData
 
 @MainActor
 @Observable
 final class AppEnvironment {
+    private let log = Logger(subsystem: "com.research.pasteclone", category: "AppEnvironment")
+    private var notificationObservers: [NSObjectProtocol] = []
+
     let container: ModelContainer
     let context: ModelContext
     let excludes: ExcludeRuleStore
@@ -80,22 +84,35 @@ final class AppEnvironment {
                     interceptor.stop()
                 } else {
                     stack.activate()
-                    interceptor.onCommandV = { [weak stack, weak paster, weak interceptor] in
-                        guard let stack, let paster, let interceptor else { return }
-                        if let head = stack.popHead() {
-                            // Pop head and paste it; pause interception so our injected
-                            // ⌘V isn't re-captured by this same tap.
+                    interceptor.onCommandVIntercept = { [weak stack, weak paster, weak interceptor] in
+                        MainActor.assumeIsolated {
+                            guard let stack, let paster, let interceptor else { return false }
+                            guard let head = stack.popHead() else {
+                                // Stack is empty — exit stack mode and pass user's ⌘V through.
+                                stack.deactivate()
+                                interceptor.stop()
+                                return false
+                            }
+                            let payload = PastePayload(head)
+                            if !stack.isActive {
+                                // Last item popped — stop intercepting immediately.
+                                interceptor.stop()
+                            }
+                            // Pause interception while pasting so our injected ⌘V isn't re-captured.
                             Task { @MainActor in
                                 interceptor.pauseInterception()
-                                await paster.paste(head)
-                                interceptor.resumeInterception()
+                                defer { interceptor.resumeInterception() }
+                                await paster.paste(payload)
                             }
-                        } else {
-                            // Stack drained — exit stack mode and let the next paste be normal.
-                            interceptor.stop()
+                            return true
                         }
                     }
-                    interceptor.start()
+                    if !interceptor.start() {
+                        stack.deactivate()
+                        AppSettings.shared.playErrorSound()
+                        Logger(subsystem: "com.research.pasteclone", category: "AppEnvironment")
+                            .error("Failed to start CommandVInterceptor — Accessibility permission may be missing")
+                    }
                 }
             },
             cyclePinboard: { [weak viewModel] forward in
@@ -122,6 +139,9 @@ final class AppEnvironment {
         HistoryPruner.prune(context: context)
         autoBackup.start()
 
+        wireHUDNotifications()
+
+        #if DEBUG
         // 调试入口：外部可通过 distributed notification 唤起 HUD
         DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.research.pasteclone.showHUD"),
@@ -154,9 +174,110 @@ final class AppEnvironment {
                 NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             }
         }
-        NSLog("[PasteClone] bootstrap done, ready; loginItem=\(String(describing: LoginItem.status))")
+        #endif
+
+        log.info("bootstrap done, ready; loginItem=\(String(describing: LoginItem.status), privacy: .public)")
 
         // 启动后 3s 起步,把没有缩略图的存量 item 后台补全 —— HUD 卡片墙从此都走 thumbnail 渲染。
         ThumbnailBackfill.scheduleIfNeeded(context: context)
+    }
+
+    private func resolveItem(id: UUID) -> ClipboardItem? {
+        if let item = hudViewModel.items.first(where: { $0.id == id }) {
+            return item
+        }
+        let desc = FetchDescriptor<ClipboardItem>(predicate: #Predicate { $0.id == id })
+        return try? context.fetch(desc).first
+    }
+
+    private func wireHUDNotifications() {
+        let nc = NotificationCenter.default
+
+        notificationObservers.append(
+            nc.addObserver(forName: Notification.Name("PasteClone.pasteAsPlain"), object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? UUID else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let item = self.resolveItem(id: id) else { return }
+                    await self.hud.pasteItem(item, asPlainText: true)
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(forName: Notification.Name("PasteClone.copyItem"), object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? UUID else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let item = self.resolveItem(id: id) else { return }
+                    self.paster.copy(item, asPlainText: false)
+                    self.hudViewModel.reload()
+                    self.hud.dismiss()
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(forName: Notification.Name("PasteClone.copyAsPlain"), object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? UUID else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let item = self.resolveItem(id: id) else { return }
+                    self.paster.copy(item, asPlainText: true)
+                    self.hudViewModel.reload()
+                    self.hud.dismiss()
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(forName: Notification.Name("PasteClone.shareItem"), object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? UUID else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let item = self.resolveItem(id: id) else { return }
+                    self.share(item)
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(forName: Notification.Name("PasteClone.togglePause"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.watcher.isPaused {
+                        self.watcher.resumePaste()
+                    } else {
+                        self.watcher.pause(for: .indefinite)
+                    }
+                }
+            }
+        )
+    }
+
+    private func share(_ item: ClipboardItem) {
+        let shareItems: [Any]
+        if !item.fileBookmarks.isEmpty {
+            let urls = item.fileBookmarks.compactMap { bookmark -> URL? in
+                var stale = false
+                return try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+            }
+            shareItems = urls.isEmpty ? [item.plainText ?? item.preview] : urls
+        } else if let imageData = item.imageFullData ?? item.imageData,
+                  let image = NSImage(data: imageData) {
+            shareItems = [image]
+        } else if let urlString = item.webURLString, let url = URL(string: urlString) {
+            shareItems = [url]
+        } else {
+            shareItems = [item.plainText ?? item.preview]
+        }
+
+        let picker = NSSharingServicePicker(items: shareItems)
+        if let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }),
+           let view = window.contentView {
+            let screenPoint = NSEvent.mouseLocation
+            let windowPoint = window.convertPoint(fromScreen: screenPoint)
+            let viewPoint = view.convert(windowPoint, from: nil)
+            let anchor = view.bounds.contains(viewPoint)
+                ? CGRect(origin: viewPoint, size: CGSize(width: 1, height: 1))
+                : CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            picker.show(relativeTo: anchor, of: view, preferredEdge: .minY)
+        }
     }
 }

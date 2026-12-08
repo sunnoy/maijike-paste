@@ -38,6 +38,9 @@ final class Paster {
     private weak var interceptor: CommandVInterceptor?
     private let pasteboard: NSPasteboard
     private let log = Logger(subsystem: "com.research.pasteclone", category: "Paster")
+    /// Serializes concurrent performPaste calls so rapid pastes don't clobber each other's
+    /// pasteboard backup or prematurely resume watcher/interceptor.
+    private var pendingPasteTask: Task<Void, Never>?
     /// Called after a successful paste so HUD/VM can bump lastUsedAt without holding a live model across awaits.
     var onDidPaste: ((UUID) -> Void)?
 
@@ -93,7 +96,7 @@ final class Paster {
         pasteboard.clearContents()
         let pasteboardItems = items.map { item -> NSPasteboardItem in
             let pasteboardItem = NSPasteboardItem()
-            let text = asPlainText ? (item.plainText ?? item.preview) : item.preview
+            let text = item.plainText ?? item.preview
             pasteboardItem.setString(text, forType: .string)
             return pasteboardItem
         }
@@ -106,7 +109,23 @@ final class Paster {
         try? items.first?.modelContext?.save()
     }
 
+    private func enqueuePaste(_ operation: @escaping @MainActor () async -> Void) async {
+        let previous = pendingPasteTask
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        pendingPasteTask = task
+        await task.value
+    }
+
     private func performPaste(payload: PastePayload, asPlainText: Bool, into target: NSRunningApplication?) async {
+        await enqueuePaste { [weak self] in
+            await self?.executePaste(payload: payload, asPlainText: asPlainText, into: target)
+        }
+    }
+
+    private func executePaste(payload: PastePayload, asPlainText: Bool, into target: NSRunningApplication?) async {
         if let target, !target.isTerminated {
             if #available(macOS 14.0, *) {
                 NSApp.yieldActivation(to: target)
@@ -124,19 +143,16 @@ final class Paster {
 
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
         let trusted = AXIsProcessTrusted()
-        NSLog("[PasteClone] performPaste start front=%@ target=%@ trusted=%d plain=%d preview=%@",
-              front,
-              target?.bundleIdentifier ?? "nil",
-              trusted ? 1 : 0,
-              asPlainText ? 1 : 0,
-              String(payload.preview.prefix(40)))
+        let textLen = payload.plainText?.count ?? 0
+        let hasImage = (payload.imageFullData ?? payload.imageData) != nil
+        log.debug("performPaste start front=\(front, privacy: .public) target=\(target?.bundleIdentifier ?? "nil", privacy: .public) trusted=\(trusted, privacy: .public) plain=\(asPlainText, privacy: .public) textLen=\(textLen, privacy: .public) hasImage=\(hasImage, privacy: .public)")
+
         if !trusted {
-            NSLog("[PasteClone] Accessibility NOT trusted — ⌘V injection will fail")
             log.error("Accessibility not trusted — ⌘V injection will fail")
         }
         if let target,
            NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
-            NSLog("[PasteClone] WARNING frontmost mismatch; forcing activate again")
+            log.warning("Frontmost mismatch; forcing activate again")
             _ = target.activate(options: [.activateAllWindows])
             try? await Task.sleep(for: .milliseconds(80))
         }
@@ -151,32 +167,41 @@ final class Paster {
         await Task.yield()
         try? await Task.sleep(for: .milliseconds(40))
 
-        let backup = backupPasteboard()
-        writeToPasteboard(payload: payload, asPlainText: asPlainText)
-        let typesNow = NSPasteboard.general.types?.map(\.rawValue).joined(separator: ",") ?? "(nil)"
-        let sample = NSPasteboard.general.string(forType: .string)?.prefix(60) ?? "(no string)"
-        NSLog("[PasteClone] wrote pb types=%@ string=%@", typesNow, String(sample))
-
         let destination = AppSettings.shared.pasteDestination
-        NSLog("[PasteClone] destination=%@ sendsCommandV=%d",
-              destination.rawValue, destination.sendsCommandV ? 1 : 0)
+        // Only back up the pasteboard when we will actually inject ⌘V and restore afterward.
+        let shouldBackup = destination.sendsCommandV && trusted
+        let backup = shouldBackup ? backupPasteboard() : nil
+        writeToPasteboard(payload: payload, asPlainText: asPlainText)
+
+        let typesCount = pasteboard.types?.count ?? 0
+        log.debug("wrote pb typesCount=\(typesCount, privacy: .public) destination=\(destination.rawValue, privacy: .public) sendsCommandV=\(destination.sendsCommandV, privacy: .public)")
+
         if destination.sendsCommandV {
+            guard trusted else {
+                // Leave the item on the clipboard so user can manually ⌘V; don't play success sound or overwrite.
+                AppSettings.shared.playErrorSound()
+                onDidPaste?(payload.id)
+                return
+            }
+
             // ⌘V 直前再确认焦点
             if let target, !target.isTerminated {
                 _ = target.activate(options: [.activateAllWindows])
                 try? await Task.sleep(for: .milliseconds(30))
             }
             if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier {
-                NSLog("[PasteClone] still frontmost before ⌘V — cannot inject into self")
+                log.warning("Still frontmost before ⌘V — aborting injection into self")
+                AppSettings.shared.playErrorSound()
+                return
             }
             sendCommandV()
-            NSLog("[PasteClone] ⌘V posted; front=%@",
-                  NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil")
+            let frontAfter = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"
+            log.debug("⌘V posted; front=\(frontAfter, privacy: .public)")
             AppSettings.shared.playPasteSound()
             // 目标 app 读剪贴板不会改 changeCount；必须等够再 restore
             try? await Task.sleep(for: .milliseconds(400))
             if let backup { restorePasteboard(backup) }
-            NSLog("[PasteClone] pasteboard restored")
+            log.debug("pasteboard restored")
         }
 
         onDidPaste?(payload.id)
@@ -207,7 +232,8 @@ final class Paster {
                 pasteboard.writeObjects(urls as [NSURL])
             }
         } else if let rtf = payload.rtfData {
-            pasteboard.setData(rtf, forType: .rtf)
+            let type: NSPasteboard.PasteboardType = PasteboardReader.isRTFDData(rtf) ? .rtfd : .rtf
+            pasteboard.setData(rtf, forType: type)
             if let text = payload.plainText {
                 pasteboard.setString(text, forType: .string)
             }
@@ -242,7 +268,6 @@ final class Paster {
             up.post(tap: .cghidEventTap)
             return
         }
-        NSLog("[PasteClone] failed to create CGEvent for ⌘V")
         log.error("failed to create CGEvent for ⌘V")
     }
 

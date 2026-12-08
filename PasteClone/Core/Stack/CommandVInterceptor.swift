@@ -1,18 +1,64 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 
 /// Global ⌘V interceptor that lets Paste Stack take over the system's paste behavior.
 /// Uses a CGEventTap on the session keyboard stream. Requires Accessibility (AX) trust.
-final class CommandVInterceptor {
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private nonisolated(unsafe) var paused: Bool = false
-    nonisolated(unsafe) var onCommandV: (() -> Void)?
+final class CommandVInterceptor: Sendable {
+    private struct TapHandle: @unchecked Sendable {
+        let port: CFMachPort
+        let source: CFRunLoopSource
+    }
 
+    private struct VoidCallbackBox: @unchecked Sendable {
+        let fn: () -> Void
+    }
+
+    private struct State: Sendable {
+        var handle: TapHandle?
+        var pauseCount: Int = 0
+        /// Legacy callback; if it calls `stop()` synchronously (stack empty), the event passes through.
+        var onCommandV: VoidCallbackBox?
+        /// Preferred callback: returns `true` if the ⌘V event was consumed, or `false` to pass through.
+        var onCommandVIntercept: (@Sendable () -> Bool)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var onCommandV: (() -> Void)? {
+        get { state.withLock { $0.onCommandV }?.fn }
+        set {
+            let box = newValue.map(VoidCallbackBox.init)
+            state.withLock {
+                $0.onCommandV = box
+                if box != nil { $0.onCommandVIntercept = nil }
+            }
+        }
+    }
+
+    var onCommandVIntercept: (@Sendable () -> Bool)? {
+        get { state.withLock { $0.onCommandVIntercept } }
+        set {
+            state.withLock {
+                $0.onCommandVIntercept = newValue
+                if newValue != nil { $0.onCommandV = nil }
+            }
+        }
+    }
+
+    deinit {
+        tearDownTap()
+    }
+
+    /// Starts the CGEventTap on the main run loop. Returns `false` if tap creation fails
+    /// (e.g., Accessibility permission is missing).
     @MainActor
-    func start() {
-        guard tap == nil else { return }
+    @discardableResult
+    func start() -> Bool {
+        if state.withLock({ $0.handle != nil }) {
+            return true
+        }
         let mask = (1 << CGEventType.keyDown.rawValue)
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -22,47 +68,70 @@ final class CommandVInterceptor {
             callback: CommandVInterceptor_tapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            return
+            return false
         }
-        self.tap = port
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        self.runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            return false
+        }
+        let tapHandle = TapHandle(port: port, source: source)
+        state.withLock {
+            $0.handle = tapHandle
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
+        return true
     }
 
     @MainActor
     func stop() {
-        if let tap, let runLoopSource {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+        tearDownTap()
+    }
+
+    private func tearDownTap() {
+        let tapHandle = state.withLock { s -> TapHandle? in
+            let h = s.handle
+            s.handle = nil
+            return h
         }
-        tap = nil
-        runLoopSource = nil
+        if let tapHandle {
+            CGEvent.tapEnable(tap: tapHandle.port, enable: false)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), tapHandle.source, .commonModes)
+            CFMachPortInvalidate(tapHandle.port)
+        }
     }
 
     /// Briefly suspend interception while we re-post ⌘V ourselves.
     @MainActor
     func suspend(_ block: () -> Void) {
-        paused = true
+        pauseInterception()
+        defer { resumeInterception() }
         block()
-        paused = false
     }
 
     func pauseInterception() {
-        paused = true
+        state.withLock { $0.pauseCount += 1 }
     }
 
     func resumeInterception() {
-        paused = false
+        state.withLock {
+            if $0.pauseCount > 0 {
+                $0.pauseCount -= 1
+            }
+        }
     }
 
     nonisolated fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            if let tapHandle = state.withLock({ $0.handle }) {
+                CGEvent.tapEnable(tap: tapHandle.port, enable: true)
+            }
             return Unmanaged.passUnretained(event)
         }
-        guard !paused else { return Unmanaged.passUnretained(event) }
+        let (isPaused, intercept, legacy) = state.withLock {
+            ($0.pauseCount > 0, $0.onCommandVIntercept, $0.onCommandV)
+        }
+        guard !isPaused else { return Unmanaged.passUnretained(event) }
         guard type == .keyDown else { return Unmanaged.passUnretained(event) }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
@@ -71,8 +140,16 @@ final class CommandVInterceptor {
             && !flags.contains(.maskAlternate)
             && !flags.contains(.maskControl)
         if cmd && plain && keyCode == 0x09 {
-            onCommandV?()
-            return nil
+            if let intercept {
+                return intercept() ? nil : Unmanaged.passUnretained(event)
+            }
+            if let legacy {
+                legacy.fn()
+                // If legacy callback stopped the tap synchronously (empty stack), let ⌘V pass through.
+                let stillActive = state.withLock { $0.handle != nil }
+                return stillActive ? nil : Unmanaged.passUnretained(event)
+            }
+            return Unmanaged.passUnretained(event)
         }
         return Unmanaged.passUnretained(event)
     }
