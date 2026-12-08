@@ -3,6 +3,8 @@ import SwiftData
 
 @Model
 final class ClipboardItem {
+    #Index<ClipboardItem>([\.lastUsedAt], [\.createdAt], [\.contentHash])
+
     // CloudKit Mirroring 要求：no .unique、所有非可选字段必须有默认值、关系必须可选+有 inverse
     var id: UUID = UUID()
     var createdAt: Date = Date.distantPast
@@ -12,9 +14,9 @@ final class ClipboardItem {
     var kindsRaw: [String] = []
     var preview: String = ""
     var plainText: String?
-    var rtfData: Data?
-    var htmlData: Data?
-    var imageData: Data?
+    @Attribute(.externalStorage) var rtfData: Data?
+    @Attribute(.externalStorage) var htmlData: Data?
+    @Attribute(.externalStorage) var imageData: Data?
     @Attribute(.externalStorage) var imageFullData: Data?
     /// 图像缩略图(HEIC, 最大边 ~512pt × backingScale)。HUD 卡片渲染只走这条路径,
     /// 不再用 imageData/imageFullData 在主线程反复解码全分辨率图。
@@ -24,7 +26,7 @@ final class ClipboardItem {
     var imagePixelHeight: Int = 0
     var imageText: String?
     @Attribute(.externalStorage) var rawPasteboardItems: Data?
-    var fileBookmarks: [Data] = []
+    @Attribute(.externalStorage) var fileBookmarks: [Data] = []
     var webURLString: String?
     var colorHex: String?
     var contentHash: String = ""

@@ -4,9 +4,18 @@ import os
 
 @MainActor
 final class AutoBackupCoordinator {
+    private struct ScheduleState: Equatable {
+        let enabled: Bool
+        let folder: URL?
+        let intervalHours: Int
+    }
+
     private let context: ModelContext
     private let settings: AppSettings
-    private var timer: Timer?
+    nonisolated(unsafe) private var timer: Timer?
+    nonisolated(unsafe) private var defaultsObserver: (any NSObjectProtocol)?
+    private var lastScheduleState: ScheduleState?
+    private var isRunning = false
     private let log = Logger(subsystem: "com.research.pasteclone", category: "AutoBackup")
 
     init(context: ModelContext, settings: AppSettings = .shared) {
@@ -14,13 +23,24 @@ final class AutoBackupCoordinator {
         self.settings = settings
     }
 
+    deinit {
+        timer?.invalidate()
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
+    }
+
     func start() {
-        rescheduleTimer()
-        NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: UserDefaults.standard,
-            queue: .main
-        ) { [weak self] _ in Task { @MainActor in self?.rescheduleTimer() } }
+        rescheduleTimerIfNeeded()
+        if defaultsObserver == nil {
+            defaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: UserDefaults.standard,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.rescheduleTimerIfNeeded() }
+            }
+        }
 
         // 启动时如果到点就立刻跑一次,否则等到下一次定时
         if shouldRunNow() { Task { await runBackup() } }
@@ -33,6 +53,17 @@ final class AutoBackupCoordinator {
     }
 
     // MARK: - Private
+
+    private func rescheduleTimerIfNeeded() {
+        let current = ScheduleState(
+            enabled: settings.autoBackupEnabled,
+            folder: settings.autoBackupFolder,
+            intervalHours: settings.autoBackupIntervalHours
+        )
+        guard current != lastScheduleState else { return }
+        lastScheduleState = current
+        rescheduleTimer()
+    }
 
     private func rescheduleTimer() {
         timer?.invalidate()
@@ -59,24 +90,37 @@ final class AutoBackupCoordinator {
 
     @discardableResult
     private func runBackup() async -> Result<URL, any Error> {
+        guard !isRunning else {
+            return .failure(BackupError.alreadyInProgress)
+        }
         guard let folder = settings.autoBackupFolder else {
             return .failure(BackupError.noFolderConfigured)
         }
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let data = try ImportExport.export(from: context)
-            let stamp = Self.timestampFormatter.string(from: .now)
-            let url = folder.appendingPathComponent("PasteClone-\(stamp).json")
-            try data.write(to: url, options: .atomic)
+        isRunning = true
+        defer { isRunning = false }
 
-            // latest symlink-ish: 用户找最近一份不用挑
-            let latest = folder.appendingPathComponent("PasteClone-latest.json")
-            try? FileManager.default.removeItem(at: latest)
-            try? data.write(to: latest, options: .atomic)
+        // Snapshot Sendable DTOs on MainActor, then encode & write off-main.
+        let snapshot = ImportExport.snapshot(from: context)
+        let keepCount = max(1, settings.autoBackupKeepCount)
+        let stamp = Self.timestampFormatter.string(from: .now)
+
+        do {
+            let (url, byteCount) = try await Task.detached(priority: .utility) { () throws -> (URL, Int) in
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let data = try ImportExport.encode(snapshot)
+                let url = folder.appendingPathComponent("PasteClone-\(stamp).json")
+                try Self.writeAtomicallyWithOwnerPermissions(data, to: url)
+
+                // latest copy: atomically replaced without deleting first
+                let latest = folder.appendingPathComponent("PasteClone-latest.json")
+                try? Self.writeAtomicallyWithOwnerPermissions(data, to: latest)
+
+                Self.rotate(in: folder, keep: keepCount)
+                return (url, data.count)
+            }.value
 
             settings.recordAutoBackup(at: .now)
-            rotate(in: folder, keep: settings.autoBackupKeepCount)
-            log.info("backup written: \(url.path, privacy: .public) (\(data.count) bytes)")
+            log.info("backup written: \(url.path, privacy: .public) (\(byteCount) bytes)")
             return .success(url)
         } catch {
             log.error("backup failed: \(error.localizedDescription, privacy: .public)")
@@ -84,8 +128,27 @@ final class AutoBackupCoordinator {
         }
     }
 
+    /// Write data to a 0600 temp file in the destination directory and atomically rename into place.
+    private nonisolated static func writeAtomicallyWithOwnerPermissions(_ data: Data, to destination: URL) throws {
+        let tempURL = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(
+            atPath: tempURL.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if rename(tempURL.path, destination.path) != 0 {
+            let err = errno
+            try? FileManager.default.removeItem(at: tempURL)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+    }
+
     /// 保留最新 N 份带时间戳的备份,删除多余的(不动 latest.json)
-    private func rotate(in folder: URL, keep: Int) {
+    private nonisolated static func rotate(in folder: URL, keep: Int) {
+        let effectiveKeep = max(1, keep)
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: folder,
             includingPropertiesForKeys: [.contentModificationDateKey]
@@ -98,8 +161,8 @@ final class AutoBackupCoordinator {
                 let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return a > b
             }
-        guard candidates.count > keep else { return }
-        for url in candidates.dropFirst(keep) {
+        guard candidates.count > effectiveKeep else { return }
+        for url in candidates.dropFirst(effectiveKeep) {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -114,9 +177,11 @@ final class AutoBackupCoordinator {
 
     enum BackupError: LocalizedError {
         case noFolderConfigured
+        case alreadyInProgress
         var errorDescription: String? {
             switch self {
             case .noFolderConfigured: return "No backup folder configured."
+            case .alreadyInProgress: return "A backup is already in progress."
             }
         }
     }

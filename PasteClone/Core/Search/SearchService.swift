@@ -13,7 +13,7 @@ final class SearchService {
     private let context: ModelContext
     /// sourceApps 结果缓存；clipboard 变化时失效。
     private var sourceAppsCache: [SearchSourceApp]?
-    private var sourceAppsObserver: (any NSObjectProtocol)?
+    nonisolated(unsafe) private var sourceAppsObserver: (any NSObjectProtocol)?
 
     init(context: ModelContext) {
         self.context = context
@@ -23,6 +23,12 @@ final class SearchService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.sourceAppsCache = nil }
+        }
+    }
+
+    deinit {
+        if let sourceAppsObserver {
+            NotificationCenter.default.removeObserver(sourceAppsObserver)
         }
     }
 
@@ -36,37 +42,78 @@ final class SearchService {
 
         let pinboardID = query.pinboardID
         let favoritesOnly = query.favoritesOnly
-
-        // 按 lastUsedAt 倒序：粘贴/再次复制过的条目会顶到最前
-        var descriptor = FetchDescriptor<ClipboardItem>(
-            predicate: #Predicate { item in
-                (pinboardID == nil || item.pinboard?.id == pinboardID)
-                && (!favoritesOnly || item.isFavorite)
-            },
-            sortBy: [SortDescriptor(\.lastUsedAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
-        var items = (try? context.fetch(descriptor)) ?? []
-
+        let sourceBundleID = query.sourceBundleID
         let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var items: [ClipboardItem]
         if !text.isEmpty {
-            let indexed = Set(SearchIndex.shared.search(text))
-            items = items.filter { item in
-                indexed.contains(item.id) ||
-                    searchCorpus(for: item).localizedStandardContains(text)
+            // 先查 FTS5 全量索引，避免只在前 120 条里做交集导致更早的历史记录搜不到。
+            let ftsLimit = max(limit * 4, 500)
+            let ftsIDs = SearchIndex.shared.search(text, limit: ftsLimit)
+            var matchedByID: [UUID: ClipboardItem] = [:]
+
+            if !ftsIDs.isEmpty {
+                let idSet = Set(ftsIDs)
+                let ftsDescriptor = FetchDescriptor<ClipboardItem>(
+                    predicate: #Predicate { item in
+                        idSet.contains(item.id)
+                        && (pinboardID == nil || item.pinboard?.id == pinboardID)
+                        && (!favoritesOnly || item.isFavorite)
+                        && (sourceBundleID == nil || item.sourceBundleID == sourceBundleID)
+                    },
+                    sortBy: [SortDescriptor(\.lastUsedAt, order: .reverse)]
+                )
+                let ftsItems = (try? context.fetch(ftsDescriptor)) ?? []
+                for item in ftsItems {
+                    matchedByID[item.id] = item
+                }
             }
+
+            // 补充子串匹配（覆盖词中子串或尚未写入 FTS 的近期条目）
+            var fallbackDescriptor = FetchDescriptor<ClipboardItem>(
+                predicate: #Predicate { item in
+                    (pinboardID == nil || item.pinboard?.id == pinboardID)
+                    && (!favoritesOnly || item.isFavorite)
+                    && (sourceBundleID == nil || item.sourceBundleID == sourceBundleID)
+                },
+                sortBy: [SortDescriptor(\.lastUsedAt, order: .reverse)]
+            )
+            fallbackDescriptor.fetchLimit = max(limit, 200)
+            let recentItems = (try? context.fetch(fallbackDescriptor)) ?? []
+            for item in recentItems where matchedByID[item.id] == nil {
+                if searchCorpus(for: item).localizedStandardContains(text) {
+                    matchedByID[item.id] = item
+                }
+            }
+
+            items = matchedByID.values.sorted { $0.lastUsedAt > $1.lastUsedAt }
+        } else {
+            // 按 lastUsedAt 倒序：粘贴/再次复制过的条目会顶到最前
+            var descriptor = FetchDescriptor<ClipboardItem>(
+                predicate: #Predicate { item in
+                    (pinboardID == nil || item.pinboard?.id == pinboardID)
+                    && (!favoritesOnly || item.isFavorite)
+                    && (sourceBundleID == nil || item.sourceBundleID == sourceBundleID)
+                },
+                sortBy: [SortDescriptor(\.lastUsedAt, order: .reverse)]
+            )
+            // 只有在没有额外内存过滤条件时才直接施加 fetchLimit，避免过滤后条数不足
+            if query.kinds.isEmpty && query.dateFilter == nil {
+                descriptor.fetchLimit = limit
+            }
+            items = (try? context.fetch(descriptor)) ?? []
         }
 
         if !query.kinds.isEmpty {
             items = items.filter { !$0.kinds.isDisjoint(with: query.kinds) }
         }
 
-        if let bundleID = query.sourceBundleID {
-            items = items.filter { $0.sourceBundleID == bundleID }
-        }
-
         if let dateFilter = query.dateFilter {
             items = items.filter { dateFilter.contains($0.createdAt) }
+        }
+
+        if items.count > limit {
+            items = Array(items.prefix(limit))
         }
 
         return items

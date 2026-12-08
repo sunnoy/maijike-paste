@@ -10,15 +10,20 @@ import Foundation
 final class VocabularySuggester {
     static let shared = VocabularySuggester()
 
+    /// Maximum number of terms kept in memory so Levenshtein scans stay fast.
+    private static let maxVocabularySize = 5_000
+
     /// In-memory copy of the vocabulary table for fast lookup. Loaded lazily.
     private var terms: [String: Int] = [:]
     private var loaded = false
 
     func record(_ text: String) {
         let tokens = Self.tokenize(text)
+        guard !tokens.isEmpty else { return }
         for token in tokens {
             terms[token, default: 0] += 1
         }
+        trimVocabularyIfNeeded()
         // Best-effort persist into SearchIndex.vocabulary.
         SearchIndex.shared.recordVocabulary(tokens: tokens)
     }
@@ -28,22 +33,33 @@ final class VocabularySuggester {
         let token = Self.normalize(query)
         guard !token.isEmpty else { return [] }
         if terms[token] != nil { return [] }
-        let candidates = terms.keys.lazy
-            .map { ($0, Self.distance($0, token), self.terms[$0] ?? 0) }
-            .filter { $0.1 <= max(2, token.count / 3 + 1) }
-            .sorted { lhs, rhs in
-                if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
-                return lhs.2 > rhs.2
+        let maxDistance = max(2, token.count / 3 + 1)
+        var candidates: [(String, Int, Int)] = []
+        candidates.reserveCapacity(min(limit * 4, 32))
+        for (term, freq) in terms {
+            let dist = Self.distance(term, token, maxDistance: maxDistance)
+            if dist <= maxDistance {
+                candidates.append((term, dist, freq))
             }
-            .prefix(limit)
-            .map { $0.0 }
-        return Array(candidates)
+        }
+        candidates.sort { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
+            return lhs.2 > rhs.2
+        }
+        return Array(candidates.prefix(limit).map(\.0))
     }
 
     private func ensureLoaded() {
         guard !loaded else { return }
         loaded = true
-        terms = SearchIndex.shared.loadVocabulary()
+        terms = SearchIndex.shared.loadVocabulary(limit: Self.maxVocabularySize)
+        trimVocabularyIfNeeded()
+    }
+
+    private func trimVocabularyIfNeeded() {
+        guard terms.count > Self.maxVocabularySize + 500 else { return }
+        let kept = terms.sorted { $0.value > $1.value }.prefix(Self.maxVocabularySize)
+        terms = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
     }
 
     private static func tokenize(_ text: String) -> [String] {
@@ -58,25 +74,29 @@ final class VocabularySuggester {
         s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Standard Levenshtein distance, with an early-out when the bound is exceeded.
-    private static func distance(_ a: String, _ b: String) -> Int {
+    /// Standard Levenshtein distance, with an early-out when `maxDistance` is exceeded.
+    private static func distance(_ a: String, _ b: String, maxDistance: Int) -> Int {
         let ac = Array(a), bc = Array(b)
         let m = ac.count, n = bc.count
         if m == 0 { return n }
         if n == 0 { return m }
-        if abs(m - n) > max(m, n) { return max(m, n) }
+        if abs(m - n) > maxDistance { return maxDistance + 1 }
         var prev = Array(0...n)
         var curr = Array(repeating: 0, count: n + 1)
         for i in 1...m {
             curr[0] = i
+            var rowMin = i
             for j in 1...n {
                 let cost = ac[i - 1] == bc[j - 1] ? 0 : 1
-                curr[j] = min(
+                let val = min(
                     curr[j - 1] + 1,
                     prev[j] + 1,
                     prev[j - 1] + cost
                 )
+                curr[j] = val
+                if val < rowMin { rowMin = val }
             }
+            if rowMin > maxDistance { return maxDistance + 1 }
             swap(&prev, &curr)
         }
         return prev[n]

@@ -14,9 +14,9 @@ import SQLite3
 final class SearchIndex {
     static let shared = SearchIndex()
 
-    private var db: OpaquePointer?
+    nonisolated(unsafe) private var db: OpaquePointer?
     private let dbURL: URL
-    private let currentSchemaVersion: Int = 2
+    private let currentSchemaVersion: Int = 3
 
     init() {
         let support = (try? FileManager.default.url(
@@ -32,10 +32,18 @@ final class SearchIndex {
         createSchema()
     }
 
+    deinit {
+        if let db {
+            sqlite3_close_v2(db)
+        }
+    }
+
     private func open() {
         var handle: OpaquePointer?
         if sqlite3_open(dbURL.path, &handle) == SQLITE_OK {
             self.db = handle
+            sqlite3_exec(handle, "PRAGMA journal_mode=WAL;", nil, nil, nil)
+            sqlite3_exec(handle, "PRAGMA synchronous=NORMAL;", nil, nil, nil)
         }
     }
 
@@ -51,17 +59,18 @@ final class SearchIndex {
         }
         sqlite3_finalize(checkStmt)
         if oldVersion < currentSchemaVersion {
-            // tokenchars 改了 → 重建 fts 索引（旧 schema 不会被新查询命中代码 token）
+            // tokenchars / contentful FTS5 迁移 → 重建 fts 索引
             sqlite3_exec(db, "DROP TABLE IF EXISTS items_fts;", nil, nil, nil)
         }
 
         // fts5 tokenize: unicode61 + tokenchars 保留 # $ % { } [ ] _ . - 这样可以搜
         // hex 颜色 (#FF0000)、JSON ({key}, [1])、变量名 (snake_case)、URL path (foo/bar)、
         // 文件后缀 (.swift)、命名空间 (a.b.c)
+        // 使用标准 contentful FTS5 表（不设 content='items'），支持直接 DELETE WHERE rowid = ? 而不会损坏索引。
         let fts5Tokenize = "tokenize='unicode61 tokenchars ''#$%{}[]_.-'''"
         let statements = [
             "CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, app TEXT, timestamp REAL, type INTEGER, title TEXT, content TEXT, device TEXT);",
-            "CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(app, type, title, content, device, content='items', content_rowid='rowid', \(fts5Tokenize));",
+            "CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(app, type, title, content, device, \(fts5Tokenize));",
             "CREATE TABLE IF NOT EXISTS items_ocr(item_id TEXT PRIMARY KEY, metadata TEXT);",
             "CREATE TABLE IF NOT EXISTS ocr_queue(id TEXT PRIMARY KEY, added_at REAL);",
             "CREATE TABLE IF NOT EXISTS fts_queue(id TEXT PRIMARY KEY, added_at REAL);",
@@ -76,9 +85,14 @@ final class SearchIndex {
         sqlite3_exec(db, "INSERT INTO schema_version(version) VALUES(\(currentSchemaVersion));", nil, nil, nil)
 
         if oldVersion < currentSchemaVersion && oldVersion > 0 {
-            // 重建后需要把 items 里的内容重新插入 fts。INSERT INTO ... fts5 special rebuild 命令：
-            sqlite3_exec(db, "INSERT INTO items_fts(items_fts) VALUES('rebuild');", nil, nil, nil)
-            NSLog("[SearchIndex] migrated tokenize: v\(oldVersion) → v\(currentSchemaVersion), rebuilt fts")
+            // 重建 contentful FTS5 表：从 items 回填现有记录
+            let backfillSQL = """
+                INSERT INTO items_fts(rowid, app, type, title, content, device)
+                SELECT rowid, COALESCE(app, ''), CAST(type AS TEXT), COALESCE(title, ''), COALESCE(content, ''), COALESCE(device, '')
+                FROM items;
+            """
+            sqlite3_exec(db, backfillSQL, nil, nil, nil)
+            NSLog("[SearchIndex] migrated schema: v\(oldVersion) → v\(currentSchemaVersion), rebuilt fts")
         }
     }
 
@@ -108,8 +122,10 @@ final class SearchIndex {
         .joined(separator: "\n")
         let device = item.device?.name ?? ""
 
-        // Delete any prior FTS row before re-insert (FTS5 has no INSERT OR REPLACE on rowid).
-        sqlite3_exec(db, "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE id='\(id)');", nil, nil, nil)
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil)
+
+        // Delete any prior FTS row before re-insert (safe on standard contentful FTS5 table).
+        deleteParameterized(sql: "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE id = ?);", key: id)
 
         let sql = "INSERT OR REPLACE INTO items(id, app, timestamp, type, title, content, device) VALUES(?,?,?,?,?,?,?);"
         var stmt: OpaquePointer?
@@ -125,7 +141,8 @@ final class SearchIndex {
         }
         sqlite3_finalize(stmt)
 
-        let ftsSQL = "INSERT INTO items_fts(rowid, app, type, title, content, device) VALUES((SELECT rowid FROM items WHERE id=?),?,?,?,?,?);"
+        let ftsSQL = "INSERT INTO items_fts(rowid, app, type, title, content, device) VALUES((SELECT rowid FROM items WHERE id = ?),?,?,?,?,?);"
+        stmt = nil
         if sqlite3_prepare_v2(db, ftsSQL, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(stmt, 2, app, -1, SQLITE_TRANSIENT)
@@ -137,16 +154,31 @@ final class SearchIndex {
         }
         sqlite3_finalize(stmt)
 
+        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+
         if item.imageData != nil && item.imageText == nil {
             enqueueOCR(id: id)
         }
+    }
+
+    /// Escape user query tokens for FTS5 MATCH so punctuation and boolean operators
+    /// (`"`, `:`, `-`, `#`, `*`, `^`, `(`, `)`, `OR`, `AND`, `NOT`) are matched literally.
+    static func buildFTSQuery(from raw: String) -> String? {
+        let tokens = raw
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { token -> String in
+                let escaped = token.replacingOccurrences(of: "\"", with: "\"\"")
+                return "\"\(escaped)\"*"
+            }
+        guard !tokens.isEmpty else { return nil }
+        return tokens.joined(separator: " ")
     }
 
     /// Search by free-text query; returns matching item UUIDs ordered by recency.
     func search(_ query: String, limit: Int = 200) -> [UUID] {
         guard let db else { return [] }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard let ftsQuery = Self.buildFTSQuery(from: trimmed) else { return [] }
         let sql = """
             SELECT items.id FROM items
             JOIN items_fts ON items.rowid = items_fts.rowid
@@ -157,7 +189,7 @@ final class SearchIndex {
         var stmt: OpaquePointer?
         var results: [UUID] = []
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, trimmed + "*", -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 1, ftsQuery, -1, SQLITE_TRANSIENT)
             sqlite3_bind_int(stmt, 2, Int32(limit))
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let cstr = sqlite3_column_text(stmt, 0),
@@ -192,16 +224,29 @@ final class SearchIndex {
             sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)
-        sqlite3_exec(db, "DELETE FROM ocr_queue WHERE id='\(itemID)';", nil, nil, nil)
+        deleteParameterized(sql: "DELETE FROM ocr_queue WHERE id = ?;", key: itemID)
     }
 
     func delete(id: UUID) {
         guard let db else { return }
         let key = id.uuidString
-        sqlite3_exec(db, "DELETE FROM items WHERE id='\(key)';", nil, nil, nil)
-        sqlite3_exec(db, "DELETE FROM items_ocr WHERE item_id='\(key)';", nil, nil, nil)
-        sqlite3_exec(db, "DELETE FROM ocr_queue WHERE id='\(key)';", nil, nil, nil)
-        sqlite3_exec(db, "DELETE FROM fts_queue WHERE id='\(key)';", nil, nil, nil)
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil)
+        deleteParameterized(sql: "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE id = ?);", key: key)
+        deleteParameterized(sql: "DELETE FROM items WHERE id = ?;", key: key)
+        deleteParameterized(sql: "DELETE FROM items_ocr WHERE item_id = ?;", key: key)
+        deleteParameterized(sql: "DELETE FROM ocr_queue WHERE id = ?;", key: key)
+        deleteParameterized(sql: "DELETE FROM fts_queue WHERE id = ?;", key: key)
+        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+    }
+
+    private func deleteParameterized(sql: String, key: String) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
     }
 
     // MARK: - Vocabulary
@@ -222,13 +267,14 @@ final class SearchIndex {
         sqlite3_exec(db, "COMMIT;", nil, nil, nil)
     }
 
-    func loadVocabulary(minimumCount: Int = 1) -> [String: Int] {
+    func loadVocabulary(minimumCount: Int = 1, limit: Int = 5_000) -> [String: Int] {
         guard let db else { return [:] }
         var result: [String: Int] = [:]
-        let sql = "SELECT term, count FROM vocabulary WHERE count >= ?;"
+        let sql = "SELECT term, count FROM vocabulary WHERE count >= ? ORDER BY count DESC LIMIT ?;"
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_int(stmt, 1, Int32(minimumCount))
+            sqlite3_bind_int(stmt, 2, Int32(limit))
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let cstr = sqlite3_column_text(stmt, 0) {
                     let term = String(cString: cstr)

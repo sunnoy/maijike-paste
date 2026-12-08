@@ -57,18 +57,23 @@ enum SharedModelContainer {
         if let container = tryLoad(schema: schema, cloudKit: cloudKitEnabled) {
             return container
         }
-        NSLog("[PasteClone] First ModelContainer load failed. Wiping local store and retrying.")
-        wipeLocalStore()
-        if let container = tryLoad(schema: schema, cloudKit: cloudKitEnabled) {
-            return container
-        }
+
+        // CloudKit 加载失败时，先降级到本地只读/本地 store，绝不先删用户数据！
         if cloudKitEnabled {
-            NSLog("[PasteClone] CloudKit-backed store unavailable. Falling back to local-only.")
+            NSLog("[PasteClone] CloudKit-backed store unavailable. Falling back to local-only without wiping data.")
             defaults.set(false, forKey: "syncEnabled")
             defaults.set(true, forKey: "syncFellBackToLocal")
+            cloudKitEnabled = false
             if let container = tryLoad(schema: schema, cloudKit: false) {
                 return container
             }
+        }
+
+        // 仅在本地模式也彻底无法加载时，清理 SwiftData store 文件本身并重试本地模式
+        NSLog("[PasteClone] Local ModelContainer load failed. Removing SwiftData store files and retrying.")
+        wipeLocalStore()
+        if let container = tryLoad(schema: schema, cloudKit: false) {
+            return container
         }
         fatalError("Failed to create ModelContainer after all retries.")
     }()
@@ -98,7 +103,7 @@ enum SharedModelContainer {
         }
     }
 
-    /// 删除 SwiftData 默认 store 文件（schema 不兼容时兜底）
+    /// 删除 SwiftData 默认 store 文件（仅在本地回退也失败时兜底；绝不删除整个 bundleID 目录）
     private static func wipeLocalStore() {
         let fm = FileManager.default
         // SwiftData 默认 store 在 ApplicationSupportDirectory/default.store(.shm/.wal)
@@ -108,18 +113,17 @@ enum SharedModelContainer {
             // 兼容旧路径
             "Default.store", "Default.store-shm", "Default.store-wal",
         ]
-        for name in candidates {
-            let url = dir.appendingPathComponent(name)
-            if fm.fileExists(atPath: url.path) {
-                try? fm.removeItem(at: url)
-                NSLog("[PasteClone] Removed legacy store: \(url.lastPathComponent)")
-            }
-        }
-        // 也清掉 bundle id 子目录
+        var searchDirs = [dir]
         if let bundleID = Bundle.main.bundleIdentifier {
-            let sub = dir.appendingPathComponent(bundleID)
-            if fm.fileExists(atPath: sub.path) {
-                try? fm.removeItem(at: sub)
+            searchDirs.append(dir.appendingPathComponent(bundleID, isDirectory: true))
+        }
+        for baseDir in searchDirs {
+            for name in candidates {
+                let url = baseDir.appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
+                    NSLog("[PasteClone] Removed SwiftData store file: \(url.path)")
+                }
             }
         }
     }

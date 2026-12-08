@@ -49,8 +49,8 @@ final class AppSettings: ObservableObject {
         static let autoBackupLastAt = "autoBackupLastAt"
     }
 
-    private var observers: [NSObjectProtocol] = []
-    private var bag = Set<AnyCancellable>()
+    nonisolated(unsafe) private var defaultsObserver: (any NSObjectProtocol)?
+    private var lastLaunchAtLogin: Bool
 
     private init() {
         let d = UserDefaults.standard
@@ -82,43 +82,71 @@ final class AppSettings: ObservableObject {
         self.autoBackupIntervalHours = max(1, d.integer(forKey: Keys.autoBackupIntervalHours))
         self.autoBackupKeepCount = max(1, d.integer(forKey: Keys.autoBackupKeepCount))
         self.autoBackupLastAt = d.object(forKey: Keys.autoBackupLastAt) as? Date
+        self.lastLaunchAtLogin = d.bool(forKey: Keys.launchAtLogin)
 
-        // Mirror writes from SwiftUI AppStorage back into @Published streams.
-        observe(Keys.pasteDestination) { [weak self] in
-            guard let self else { return }
-            let raw = UserDefaults.standard.string(forKey: Keys.pasteDestination) ?? "active-app"
-            self.pasteDestination = PasteDestination(rawValue: raw) ?? .activeApp
+        // Single observer mirrors writes from SwiftUI AppStorage back into @Published streams
+        // only when values actually change.
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.syncFromDefaults() }
         }
-        observe(Keys.alwaysPlainText) { [weak self] in self?.alwaysPlainText = UserDefaults.standard.bool(forKey: Keys.alwaysPlainText) }
-        observe(Keys.soundEffects) { [weak self] in self?.soundEffects = UserDefaults.standard.bool(forKey: Keys.soundEffects) }
-        observe(Keys.showMenuBar) { [weak self] in self?.showMenuBar = UserDefaults.standard.bool(forKey: Keys.showMenuBar) }
-        observe(Keys.runInBackground) { [weak self] in self?.runInBackground = UserDefaults.standard.bool(forKey: Keys.runInBackground) }
-        observe(Keys.historyForever) { [weak self] in self?.historyForever = UserDefaults.standard.bool(forKey: Keys.historyForever) }
-        observe(Keys.historyRetentionDays) { [weak self] in
-            self?.historyRetentionDays = UserDefaults.standard.integer(forKey: Keys.historyRetentionDays)
+    }
+
+    deinit {
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
         }
-        observe(Keys.compactMode) { [weak self] in self?.compactMode = UserDefaults.standard.bool(forKey: Keys.compactMode) }
-        observe(Keys.autoBackupEnabled) { [weak self] in self?.autoBackupEnabled = UserDefaults.standard.bool(forKey: Keys.autoBackupEnabled) }
-        observe(Keys.autoBackupFolder) { [weak self] in
-            let raw = UserDefaults.standard.string(forKey: Keys.autoBackupFolder)
-            self?.autoBackupFolder = raw.flatMap { URL(fileURLWithPath: $0) }
-        }
-        observe(Keys.autoBackupIntervalHours) { [weak self] in
-            self?.autoBackupIntervalHours = max(1, UserDefaults.standard.integer(forKey: Keys.autoBackupIntervalHours))
-        }
-        observe(Keys.autoBackupKeepCount) { [weak self] in
-            self?.autoBackupKeepCount = max(1, UserDefaults.standard.integer(forKey: Keys.autoBackupKeepCount))
-        }
-        observe(Keys.autoBackupLastAt) { [weak self] in
-            self?.autoBackupLastAt = UserDefaults.standard.object(forKey: Keys.autoBackupLastAt) as? Date
-        }
+    }
+
+    private func syncFromDefaults() {
+        let d = UserDefaults.standard
+
+        let newPasteDestination = PasteDestination(rawValue: d.string(forKey: Keys.pasteDestination) ?? "active-app") ?? .activeApp
+        if pasteDestination != newPasteDestination { pasteDestination = newPasteDestination }
+
+        let newAlwaysPlainText = d.bool(forKey: Keys.alwaysPlainText)
+        if alwaysPlainText != newAlwaysPlainText { alwaysPlainText = newAlwaysPlainText }
+
+        let newSoundEffects = d.bool(forKey: Keys.soundEffects)
+        if soundEffects != newSoundEffects { soundEffects = newSoundEffects }
+
+        let newShowMenuBar = d.bool(forKey: Keys.showMenuBar)
+        if showMenuBar != newShowMenuBar { showMenuBar = newShowMenuBar }
+
+        let newRunInBackground = d.bool(forKey: Keys.runInBackground)
+        if runInBackground != newRunInBackground { runInBackground = newRunInBackground }
+
+        let newHistoryForever = d.bool(forKey: Keys.historyForever)
+        if historyForever != newHistoryForever { historyForever = newHistoryForever }
+
+        let newHistoryRetentionDays = d.integer(forKey: Keys.historyRetentionDays)
+        if historyRetentionDays != newHistoryRetentionDays { historyRetentionDays = newHistoryRetentionDays }
+
+        let newCompactMode = d.bool(forKey: Keys.compactMode)
+        if compactMode != newCompactMode { compactMode = newCompactMode }
+
+        let newAutoBackupEnabled = d.bool(forKey: Keys.autoBackupEnabled)
+        if autoBackupEnabled != newAutoBackupEnabled { autoBackupEnabled = newAutoBackupEnabled }
+
+        let newAutoBackupFolder = d.string(forKey: Keys.autoBackupFolder).flatMap { URL(fileURLWithPath: $0) }
+        if autoBackupFolder != newAutoBackupFolder { autoBackupFolder = newAutoBackupFolder }
+
+        let newAutoBackupIntervalHours = max(1, d.integer(forKey: Keys.autoBackupIntervalHours))
+        if autoBackupIntervalHours != newAutoBackupIntervalHours { autoBackupIntervalHours = newAutoBackupIntervalHours }
+
+        let newAutoBackupKeepCount = max(1, d.integer(forKey: Keys.autoBackupKeepCount))
+        if autoBackupKeepCount != newAutoBackupKeepCount { autoBackupKeepCount = newAutoBackupKeepCount }
+
+        let newAutoBackupLastAt = d.object(forKey: Keys.autoBackupLastAt) as? Date
+        if autoBackupLastAt != newAutoBackupLastAt { autoBackupLastAt = newAutoBackupLastAt }
 
         // 只在 launchAtLogin 真的变了才碰 SMAppService ——
         // UserDefaults.didChangeNotification 会在任意 key 变化时广播，盲目 register/unregister 会搞挂登录项。
-        var lastLaunchAtLogin = d.bool(forKey: Keys.launchAtLogin)
-        observe(Keys.launchAtLogin) {
-            let on = UserDefaults.standard.bool(forKey: Keys.launchAtLogin)
-            guard on != lastLaunchAtLogin else { return }
+        let on = d.bool(forKey: Keys.launchAtLogin)
+        if on != lastLaunchAtLogin {
             lastLaunchAtLogin = on
             do {
                 try LoginItem.setEnabled(on)
@@ -128,19 +156,10 @@ final class AppSettings: ObservableObject {
                 let actuallyOn = LoginItem.isEnabled
                 if actuallyOn != on {
                     lastLaunchAtLogin = actuallyOn
-                    UserDefaults.standard.set(actuallyOn, forKey: Keys.launchAtLogin)
+                    d.set(actuallyOn, forKey: Keys.launchAtLogin)
                 }
             }
         }
-    }
-
-    private func observe(_ key: String, action: @escaping @MainActor () -> Void) {
-        let token = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: UserDefaults.standard,
-            queue: .main
-        ) { _ in Task { @MainActor in action() } }
-        observers.append(token)
     }
 
     /// Play the paste/copy sound when `soundEffects` is on.

@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 
 enum ImportExport {
-    struct PortableItem: Codable {
+    struct PortableItem: Codable, Sendable {
         let id: UUID
         let createdAt: Date
         let lastUsedAt: Date
@@ -20,10 +20,11 @@ enum ImportExport {
         let imageBase64: String?
     }
 
+    /// Snapshot all items on MainActor into Sendable DTOs so JSON encoding can run off-main.
     @MainActor
-    static func export(from context: ModelContext) throws -> Data {
+    static func snapshot(from context: ModelContext) -> [PortableItem] {
         let items = (try? context.fetch(FetchDescriptor<ClipboardItem>())) ?? []
-        let portable = items.map { item in
+        return items.map { item in
             PortableItem(
                 id: item.id,
                 createdAt: item.createdAt,
@@ -42,6 +43,9 @@ enum ImportExport {
                 imageBase64: (item.imageFullData ?? item.imageData)?.base64EncodedString()
             )
         }
+    }
+
+    static func encode(_ portable: [PortableItem]) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -49,18 +53,28 @@ enum ImportExport {
     }
 
     @MainActor
+    static func export(from context: ModelContext) throws -> Data {
+        try encode(snapshot(from: context))
+    }
+
+    @MainActor
     static func `import`(_ data: Data, into context: ModelContext) throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let portable = try decoder.decode([PortableItem].self, from: data)
+        let pinboards = (try? context.fetch(FetchDescriptor<Pinboard>())) ?? []
         let pinboardCache: [String: Pinboard] = Dictionary(
-            uniqueKeysWithValues: ((try? context.fetch(FetchDescriptor<Pinboard>())) ?? []).map { ($0.name, $0) }
+            pinboards.map { ($0.name, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
+        let existingItems = (try? context.fetch(FetchDescriptor<ClipboardItem>())) ?? []
+        var existingHashes = Set(existingItems.map(\.contentHash))
+
         var inserted: [ClipboardItem] = []
         for portableItem in portable {
             let hash = portableItem.contentHash
-            let exists = (try? context.fetch(FetchDescriptor<ClipboardItem>(predicate: #Predicate { $0.contentHash == hash })))?.first
-            guard exists == nil else { continue }
+            guard !existingHashes.contains(hash) else { continue }
+            existingHashes.insert(hash)
             let item = ClipboardItem(
                 id: portableItem.id,
                 createdAt: portableItem.createdAt,

@@ -8,14 +8,15 @@ import SwiftData
 @MainActor
 final class StoreChangePublisher: ObservableObject {
     @Published private(set) var lastChange: Date = .distantPast
-    private var observers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var observers: [any NSObjectProtocol] = []
+    private var publishScheduled = false
 
     init() {
-        // Catches both SwiftData ModelContext save events and Core Data did-save.
+        // Observe SwiftData ModelContext saves and CloudKit remote changes,
+        // omitting redundant NSManagedObjectContextDidSave and coalescing bursts.
         let names: [Notification.Name] = [
-            Notification.Name("NSManagedObjectContextDidSave"),
-            Notification.Name("NSPersistentStoreRemoteChange"),
             ModelContext.didSave,
+            Notification.Name("NSPersistentStoreRemoteChange"),
         ]
         for name in names {
             let token = NotificationCenter.default.addObserver(
@@ -23,13 +24,26 @@ final class StoreChangePublisher: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.lastChange = .now }
+                Task { @MainActor in self?.schedulePublish() }
             }
             observers.append(token)
         }
     }
 
+    private func schedulePublish() {
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            self.publishScheduled = false
+            self.lastChange = .now
+        }
+    }
+
     deinit {
-        // Observers are removed automatically when the app exits.
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 }
