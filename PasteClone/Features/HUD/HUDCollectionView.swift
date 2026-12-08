@@ -54,9 +54,22 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
     /// 双击状态放 controller，避免 cell 复用 / prepareForReuse 清掉第一次点击。
     private var pendingClickItemID: UUID?
     private var pendingClickUptime: TimeInterval = 0
-    private var pendingClickResetTask: Task<Void, Never>?
+    nonisolated(unsafe) private var pendingClickResetTask: Task<Void, Never>?
+    /// Color 卡片的显示格式（0=HEX, 1=RGB, 2=HSB），按 item.id 记录以便点击切换并跨复用保持。
+    private var colorFormatIndices: [UUID: Int] = [:]
 
     enum Section { case main }
+
+    deinit {
+        pendingClickResetTask?.cancel()
+        NotificationCenter.default.removeObserver(self)
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let localClickMonitor {
+            NSEvent.removeMonitor(localClickMonitor)
+        }
+    }
 
     init(viewModel: HUDViewModel,
          onCommit: @escaping () -> Void,
@@ -191,6 +204,7 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
                     isSelected: isSelected,
                     isMultiSelected: isMultiSelected,
                     cardSize: self.currentItemSize(),
+                    colorFormatIndex: self.colorFormatIndices[clip.id] ?? 0,
                     pinboards: self.viewModel.pinboards,
                     onCommit: self.onCommit,
                     onPasteItem: self.onPasteItem,
@@ -222,6 +236,15 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         }
         pendingClickItemID = item.id
         pendingClickUptime = now
+        // Color 卡片单击切换显示格式：HEX → RGB → HSB
+        if item.primaryKind == .color {
+            let nextFormat = ((colorFormatIndices[item.id] ?? 0) + 1) % 3
+            colorFormatIndices[item.id] = nextFormat
+            if let idx = viewModel.indexOfItem(id: item.id),
+               let cell = collectionView.item(at: IndexPath(item: idx, section: 0)) as? HUDCardCell {
+                cell.updateColorFormatIndex(nextFormat)
+            }
+        }
         pendingClickResetTask?.cancel()
         pendingClickResetTask = Task { @MainActor [weak self] in
             let ns = UInt64(max(0.2, NSEvent.doubleClickInterval) * 1_000_000_000)
@@ -256,7 +279,9 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
     /// 用 layout frame 命中卡片。不依赖 cell.hitTest（SwiftUI hosting 下经常点不中）。
     @discardableResult
     private func handleLocalMouseDown(_ event: NSEvent) -> Bool {
-        guard view.window?.isVisible == true else { return false }
+        guard let hudWindow = view.window, hudWindow.isVisible, event.window === hudWindow else {
+            return false
+        }
         let locInCollection = collectionView.convert(event.locationInWindow, from: nil)
         // 优先系统 API
         if let path = collectionView.indexPathForItem(at: locInCollection),
@@ -286,12 +311,13 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
     // 用 Observation 的 withObservationTracking 替代 30Hz Timer：
     // model 没变时零开销；变了才 tick。HUD 隐藏时不再续订。
 
-    private var windowObservers: [any NSObjectProtocol] = []
+    nonisolated(unsafe) private var windowObservers: [any NSObjectProtocol] = []
+    private var scrollObserversAttached = false
     /// 滚动期间暂停观察回调合并 —— 监听 NSScrollView 的 live scroll 通知。
     private var isLiveScrolling = false
     private var observationActive = false
     /// 用 local monitor 按布局坐标命中卡片，绕开 NSCollectionView/SwiftUI hitTest 失效。
-    private var localClickMonitor: Any?
+    nonisolated(unsafe) private var localClickMonitor: Any?
 
     private func startObservation() {
         guard !observationActive else { return }
@@ -358,6 +384,8 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
 
     /// 滚动期间不做 diff —— 滑动时 viewModel.items 不会变；滚停后补一次 tick。
     private func attachScrollObservers() {
+        guard !scrollObserversAttached else { return }
+        scrollObserversAttached = true
         let nc = NotificationCenter.default
         nc.addObserver(
             self,
@@ -406,7 +434,7 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         startObservation()
         installLocalClickMonitor()
         lastAppliedIDs = []
-        lastItemFingerprint = (-1, nil, nil)
+        lastItemFingerprint = nil
         // 弹出后强制按真实高度重算 itemSize，避免沿用启动时非法尺寸
         view.needsLayout = true
         view.layoutSubtreeIfNeeded()
@@ -418,17 +446,23 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         applySnapshot(animated: false)
     }
 
-    /// 上次 tick 看到的"轻量指纹":(count, firstID, lastID, selectedIndex)。
-    /// 比 `items.map(\.id)` 全列表比较省一个量级 —— 滚动期间这几个值都不变,跳过 diff。
-    private var lastItemFingerprint: (Int, UUID?, UUID?) = (0, nil, nil)
+    /// 覆盖全列表顺序的指纹，避免中间项增删或重排被漏掉。
+    private var lastItemFingerprint: Int? = nil
+
+    private func computeFingerprint(for items: [ClipboardItem]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(items.count)
+        for item in items {
+            hasher.combine(item.id)
+        }
+        return hasher.finalize()
+    }
 
     private func tick() {
         if isLiveScrolling { return }
-        // 便宜指纹比较 —— 99% 的情况(滚动、选中切换)items 序列不变,直接 short-circuit。
-        // 真正出现增删改时 count 或首/末 id 一定会变。
         let items = viewModel.items
-        let fp: (Int, UUID?, UUID?) = (items.count, items.first?.id, items.last?.id)
-        if fp != lastItemFingerprint {
+        let fp = computeFingerprint(for: items)
+        if fp != lastItemFingerprint || items.count != lastAppliedIDs.count {
             applySnapshot(animated: true)
             lastItemFingerprint = fp
             return
@@ -452,11 +486,12 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         snapshot.appendSections([.main])
         let items = viewModel.items
         let ids = items.map(\.id)
+        let fp = computeFingerprint(for: items)
         snapshot.appendItems(ids, toSection: .main)
         dataSource.apply(snapshot, animatingDifferences: animated) { [weak self] in
             guard let self else { return }
             self.lastAppliedIDs = ids
-            self.lastItemFingerprint = (items.count, items.first?.id, items.last?.id)
+            self.lastItemFingerprint = fp
             self.lastSelectedIndex = self.viewModel.selectedIndex
             self.lastMultiSelection = self.viewModel.multiSelection
             self.refreshAllVisibleSelectionStates()
@@ -541,8 +576,8 @@ final class HUDCollectionController: NSViewController, NSCollectionViewDelegate,
         if !observationActive { startObservation() }
         attachWindowObserversIfNeeded()
         let items = viewModel.items
-        let fp: (Int, UUID?, UUID?) = (items.count, items.first?.id, items.last?.id)
-        if fp != lastItemFingerprint {
+        let fp = computeFingerprint(for: items)
+        if fp != lastItemFingerprint || items.count != lastAppliedIDs.count {
             applySnapshot(animated: false)
         }
     }
@@ -574,6 +609,7 @@ final class HUDCardCell: NSCollectionViewItem {
     private var configuredID: UUID?
     private var configuredIndex: Int = -1
     private var configuredSize: CGSize = .zero
+    private var configuredColorFormatIndex: Int = 0
     private var pinboardsForMenu: [Pinboard] = []
 
     override func loadView() {
@@ -670,6 +706,7 @@ final class HUDCardCell: NSCollectionViewItem {
                    isSelected: Bool,
                    isMultiSelected: Bool,
                    cardSize: CGSize,
+                   colorFormatIndex: Int,
                    pinboards: [Pinboard],
                    onCommit: @escaping () -> Void,
                    onPasteItem: @escaping (ClipboardItem) -> Void,
@@ -682,15 +719,21 @@ final class HUDCardCell: NSCollectionViewItem {
         self.onCardClick = onCardClick
         self.onContextAction = onContextAction
 
-        // 同 id + 同 index + 同尺寸：只更新选中圈，不重建 SwiftUI 子树（滚动复用热路径）。
+        // 同 id + 同 index + 同尺寸 + 同颜色格式：只更新选中圈，不重建 SwiftUI 子树（滚动复用热路径）。
         let needsContentRebuild =
             configuredID != item.id
             || configuredIndex != index
             || configuredSize != cardSize
+            || configuredColorFormatIndex != colorFormatIndex
             || hosting == nil
 
         if needsContentRebuild {
-            let card = HUDCardView(item: item, index: index, cardSize: cardSize)
+            let card = HUDCardView(
+                item: item,
+                index: index,
+                cardSize: cardSize,
+                colorFormatIndex: colorFormatIndex
+            )
             if let hosting {
                 hosting.rootView = card
             } else {
@@ -710,9 +753,21 @@ final class HUDCardCell: NSCollectionViewItem {
             configuredID = item.id
             configuredIndex = index
             configuredSize = cardSize
+            configuredColorFormatIndex = colorFormatIndex
         }
         setSelected(isSelected)
         setMultiSelected(isMultiSelected)
+    }
+
+    func updateColorFormatIndex(_ formatIndex: Int) {
+        guard let item = configuredItem, configuredColorFormatIndex != formatIndex else { return }
+        configuredColorFormatIndex = formatIndex
+        hosting?.rootView = HUDCardView(
+            item: item,
+            index: configuredIndex,
+            cardSize: configuredSize,
+            colorFormatIndex: formatIndex
+        )
     }
 
     /// 只改 layer 属性,不重 layout、不重渲染 SwiftUI body。
@@ -733,6 +788,7 @@ final class HUDCardCell: NSCollectionViewItem {
         configuredID = nil
         configuredIndex = -1
         configuredSize = .zero
+        configuredColorFormatIndex = 0
         multiSelectIndicator.isHidden = true
         selectionLayer.lineWidth = 0
     }

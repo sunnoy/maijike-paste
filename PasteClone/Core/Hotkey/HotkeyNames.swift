@@ -14,12 +14,6 @@ extension KeyboardShortcuts.Name {
         "pasteStack",
         default: .init(.c, modifiers: [.shift, .command])
     )
-    static let nextPinboard = Self(
-        "nextPinboard",
-        default: .init(.rightArrow, modifiers: [.command])
-    )
-    static let previousPinboard = Self(
-        "previousPinboard",
-        default: .init(.leftArrow, modifiers: [.command])
-    )
+    static let nextPinboard = Self("nextPinboard")
+    static let previousPinboard = Self("previousPinboard")
 }

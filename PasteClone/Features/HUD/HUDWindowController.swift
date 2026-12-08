@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import SwiftUI
 
 @MainActor
@@ -11,9 +12,9 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     private var previousFrontmostApp: NSRunningApplication?
     /// 持续跟踪「最近一个非 PasteClone 的前台 app」，避免菜单栏/open -a 把 target 冲掉
     private var lastExternalFrontmostApp: NSRunningApplication?
-    private var workspaceObserver: Any?
-    private var keyMonitor: Any?
-    private var globalClickMonitor: Any?
+    nonisolated(unsafe) private var workspaceObserver: Any?
+    nonisolated(unsafe) private var keyMonitor: Any?
+    nonisolated(unsafe) private var globalClickMonitor: Any?
     private weak var visualEffectView: NSVisualEffectView?
     /// 标记一次 dismiss 正在进行 —— show() 时如果置位,要主动 cancel 掉旧动画 + 阻止
     /// 旧 dismiss 的 completion 把新 show 的窗口 orderOut 掉。
@@ -35,6 +36,18 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+        }
+    }
 
     private func installFrontmostTracker() {
         lastExternalFrontmostApp = Self.frontmostExternalApp()
@@ -62,7 +75,7 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastToggleAt >= Self.toggleDebounceInterval else { return }
         lastToggleAt = now
-        if window?.isVisible == true {
+        if window?.isVisible == true && !isDismissing {
             dismiss()
         } else {
             show()
@@ -84,6 +97,7 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         // dismissNonce 自增后,上一轮 dismiss 的 completion 拿到的是旧值 → 自动跳过。
         dismissNonce += 1
         isDismissing = false  // show 重置守卫,不论上一轮 completion 是否跑过
+        scrollAccumulator = 0
 
         // 先清 UI 态、立刻出窗（用内存里上一轮的 items），再异步 reload。
         // 以前先 reload(最多 500 条) 再 orderFront —— 快捷键按下到首帧可见会被 DB 卡住。
@@ -174,11 +188,13 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         // reentry 守卫:resignKey 触发 windowDidResignKey 会重新调 dismiss(),这里直接 short-circuit。
         if isDismissing { return }
         isDismissing = true
+        scrollAccumulator = 0
         removeKeyMonitor()
         removeGlobalClickMonitor()
 
         guard let contentView = window.contentView, let layer = contentView.layer else {
             window.orderOut(nil)
+            isDismissing = false
             onDismiss?()
             return
         }
@@ -207,9 +223,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self, weak window, weak layer] in
             guard let self else { return }
-            // 期间被新 show() 打断 → 不要 orderOut,新 show 已经在用这个 window。
+            // 期间被新 show() 或更新的 dismiss() 打断 → 不要 orderOut，也不要清掉新 dismiss 的 isDismissing。
             guard self.dismissNonce == myNonce else {
-                self.isDismissing = false
                 return
             }
             window?.orderOut(nil)
@@ -416,8 +431,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         let width = full.width - sideInset * 2
         let storedHeight = UserDefaults.standard.object(forKey: "hud.height") as? CGFloat
         let defaultHeight: CGFloat = UserDefaults.standard.bool(forKey: "compactMode") ? 200 : 280
-        // 限制在 [180, 屏幕高 - bottomInset] 内
-        let maxHeight = full.height - bottomInset
+        // 限制在 [180, visibleFrame.height] 且顶端不越过菜单栏
+        let maxHeight = max(180, min(screen.visibleFrame.height, screen.visibleFrame.maxY - (full.minY + bottomInset) - 4))
         let height = max(180, min(maxHeight, storedHeight ?? defaultHeight))
         let x = full.minX + sideInset
         let y = full.minY + bottomInset
@@ -486,7 +501,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
             viewModel: viewModel,
             onCommit: { [weak self] in Task { await self?.pasteSelection() } },
             onPasteItem: { [weak self] item in Task { await self?.pasteItem(item) } },
-            onClose: { [weak self] in self?.dismiss() }
+            onClose: { [weak self] in self?.dismiss() },
+            onResize: { [weak self] _ in self?.updateShadowPath() }
         ))
         host.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(host)
@@ -523,10 +539,8 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
 
     private func installKeyMonitor() {
         removeKeyMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .leftMouseDown, .leftMouseUp]) { [weak self] event in
-            guard let self else { return event }
-            if event.type == .leftMouseDown { return event }
-            if event.type == .leftMouseUp { return event }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
             if event.type == .scrollWheel { return self.handleScroll(event) }
             return self.handle(event)
         }
@@ -643,7 +657,7 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         case 51, 117:
             let selectedItems = viewModel.orderedMultiSelection()
             let items = selectedItems.isEmpty ? [viewModel.selectedItem].compactMap { $0 } : selectedItems
-            for item in items { viewModel.delete(item) }
+            for item in items { viewModel.deleteAndRemember(item) }
             viewModel.clearMultiSelection()
             return nil
         case 31 where modifiers.contains(.command):
@@ -710,6 +724,11 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let qlPanel = QLPreviewPanel.shared(),
+           qlPanel.isVisible {
+            return
+        }
         dismiss()
     }
 
@@ -732,13 +751,25 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
         NotificationCenter.default.post(name: Notification.Name("PasteClone.togglePause"), object: nil)
     }
 
-    /// 让 ScrollView 自然处理滚动；同时把累积位移转成选择切换。
+    /// 触控板横向滑动直接交给 NSScrollView 自然滚动（不触发 moveSelection，避免与 scrollToSelectedIfNeeded 打架）；
+    /// 鼠标竖向滚轮则累计步进选中项并消费事件，由 scrollToSelectedIfNeeded 统一驱动视口。
     private var scrollAccumulator: CGFloat = 0
     private func handleScroll(_ event: NSEvent) -> NSEvent? {
-        // 优先用横向 delta；竖向滚轮时也累计为横向（鼠标用户）。
-        let delta = event.scrollingDeltaX != 0 ? event.scrollingDeltaX : event.scrollingDeltaY
+        if event.phase == .began || event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+            scrollAccumulator = 0
+        }
+
+        // 触控板平滑滚动：有横向分量时完全交给 NSScrollView，不干涉选中态
+        if event.hasPreciseScrollingDeltas && abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY) {
+            return event
+        }
+
+        // 竖向滚轮（鼠标用户）或纯竖向滑动 → 转为选中项切换，并消费事件避免双通道打架
+        let delta = event.scrollingDeltaY
+        guard delta != 0 else { return event }
         scrollAccumulator += delta
-        let step: CGFloat = 30
+        let step: CGFloat = event.hasPreciseScrollingDeltas ? 30 : 1
         while scrollAccumulator >= step {
             viewModel.moveSelection(by: -1)
             scrollAccumulator -= step
@@ -747,6 +778,6 @@ final class HUDWindowController: NSWindowController, NSWindowDelegate {
             viewModel.moveSelection(by: 1)
             scrollAccumulator += step
         }
-        return event
+        return nil
     }
 }

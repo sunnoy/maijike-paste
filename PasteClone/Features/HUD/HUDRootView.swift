@@ -6,11 +6,14 @@ struct HUDRootView: View {
     let onCommit: () -> Void
     var onPasteItem: ((ClipboardItem) -> Void)? = nil
     let onClose: () -> Void
+    var onResize: ((CGFloat) -> Void)? = nil
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
-                HUDResizeHandle(onResize: { _ in })
+                HUDResizeHandle(onResize: { newHeight in
+                    onResize?(newHeight)
+                })
                     .frame(height: 6)
                 HUDTopBar(viewModel: viewModel)
                     .frame(height: 38)
@@ -359,8 +362,8 @@ private struct HUDTopBar: View {
             Divider()
             Button("Settings…") { openSettings() }
             Button("About PasteClone") {
+                ActivationPolicyCoordinator.shared.promoteToRegular()
                 NSApp.orderFrontStandardAboutPanel(nil)
-                NSApp.activate(ignoringOtherApps: true)
             }
             Divider()
             Button("Quit PasteClone") { NSApp.terminate(nil) }
@@ -378,10 +381,7 @@ private struct HUDTopBar: View {
     }
 
     private func openSettings() {
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        ActivationPolicyCoordinator.shared.promoteToRegular()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         }

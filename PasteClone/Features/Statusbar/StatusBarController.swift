@@ -317,20 +317,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showAbout() {
+        ActivationPolicyCoordinator.shared.promoteToRegular()
         NSApp.orderFrontStandardAboutPanel(nil)
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func openPreferences() {
         // SwiftUI Settings { } 在 LSUIElement App 里需要把 activation policy 提到 .regular
-        // 才能正常弹窗。弹完之后保持 .regular 直到 settings 关掉再回 .accessory。
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        // 才能正常弹窗。弹完之后保持 .regular 直到所有普通窗口关掉后自动回 .accessory。
+        ActivationPolicyCoordinator.shared.promoteToRegular()
 
         // Wait for activation policy transition to complete before sending the action!
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {

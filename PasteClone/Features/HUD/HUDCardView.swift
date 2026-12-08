@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// HUDCardView 每次 body 都会被调用,RelativeDateTimeFormatter 内部维护 locale / calendar /
@@ -16,8 +17,10 @@ struct HUDCardView: View {
     /// 卡片实际宽高 —— 由外层 NSCollectionViewItem 在 configure 时传入精确尺寸。
     /// 不用 GeometryReader 包,避免 SwiftUI 每次外层 layout 变更都重新算 size + 重建 contentBody。
     let cardSize: CGSize
-    /// Color 卡片显示格式：0=HEX, 1=RGB, 2=HSB
-    @State private var colorFormatIndex: Int = 0
+    /// Color 卡片显示格式：0=HEX, 1=RGB, 2=HSB（由 HUDCardCell 驱动切换）
+    var colorFormatIndex: Int = 0
+
+    private static let cardSurfaceColor = Color(nsColor: .controlBackgroundColor)
 
     var body: some View {
         cardBody(size: cardSize)
@@ -69,7 +72,7 @@ struct HUDCardView: View {
 
             contentBody(size: size, onColor: .primary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(Color.white.opacity(0.98))
+                .background(Self.cardSurfaceColor)
 
             HStack {
                 Text(metaText)
@@ -82,13 +85,13 @@ struct HUDCardView: View {
             }
             .padding(.horizontal, 13)
             .frame(height: 28)
-            .background(Color.white.opacity(0.98))
+            .background(Self.cardSurfaceColor)
         }
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.black.opacity(0.08), lineWidth: 0.5)
+                .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
         )
     }
 
@@ -173,9 +176,97 @@ struct HUDCardView: View {
         case .color:
             return colorMetaText
         default:
-            let chars = item.plainText?.count ?? item.preview.count
-            return "\(chars) characters"
+            return cachedCharCountLabel
         }
+    }
+
+    private var cachedCharCountLabel: String {
+        let source = item.plainText ?? item.preview
+        let utf8Count = source.utf8.count
+        if let cached = Self.charCountCache[item.id], cached.utf8Count == utf8Count {
+            return cached.label
+        }
+        let label: String
+        if utf8Count > 20_000 {
+            // Avoid O(N) grapheme-cluster iteration on huge strings; utf8.count is O(1).
+            label = "\(utf8Count) characters"
+        } else {
+            label = "\(source.count) characters"
+        }
+        Self.charCountCache[item.id] = (utf8Count, label)
+        if Self.charCountCache.count > 400 {
+            Self.charCountCache = Dictionary(uniqueKeysWithValues: Self.charCountCache.suffix(200))
+        }
+        return label
+    }
+
+    private var displayText: String {
+        let source: String
+        if let plain = item.plainText, !plain.isEmpty {
+            source = plain
+        } else {
+            source = item.preview
+        }
+        if source.utf8.count <= 600 {
+            return source
+        }
+        return String(source.prefix(600))
+    }
+
+    nonisolated(unsafe) private static var charCountCache: [UUID: (utf8Count: Int, label: String)] = [:]
+
+    nonisolated(unsafe) private static let resolvedURLCache: NSCache<NSUUID, ResolvedURLBox> = {
+        let cache = NSCache<NSUUID, ResolvedURLBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    nonisolated(unsafe) private static let fileIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    nonisolated(unsafe) private static let fallbackImageCache: NSCache<NSUUID, NSImage> = {
+        let cache = NSCache<NSUUID, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    private static func cachedFileIcon(for path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = fileIconCache.object(forKey: key) {
+            return cached
+        }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        fileIconCache.setObject(icon, forKey: key)
+        return icon
+    }
+
+    private static func downsampledFallbackImage(for id: UUID, data: Data) -> NSImage? {
+        let key = id as NSUUID
+        if let cached = fallbackImageCache.object(forKey: key) {
+            return cached
+        }
+        let maxPixelSize: CGFloat = 1024
+        if let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                fallbackImageCache.setObject(img, forKey: key)
+                return img
+            }
+        }
+        if let img = ThumbnailGenerator.nsImage(from: data) {
+            fallbackImageCache.setObject(img, forKey: key)
+            return img
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -193,7 +284,7 @@ struct HUDCardView: View {
                         .padding(9)
                 }
             } else if let data = item.imageData ?? item.imageFullData,
-                      let img = NSImage(data: data) {
+                      let img = Self.downsampledFallbackImage(for: item.id, data: data) {
                 ZStack {
                     CheckerboardBackground()
                     Image(nsImage: img)
@@ -202,13 +293,13 @@ struct HUDCardView: View {
                         .padding(9)
                 }
             } else {
-                Color.white.opacity(0.98)
+                Self.cardSurfaceColor
             }
         case .file:
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(resolvedURLs().prefix(fileRowLimit(for: size)), id: \.self) { url in
                     HStack(spacing: 6) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                        Image(nsImage: Self.cachedFileIcon(for: url.path))
                             .resizable()
                             .frame(width: 18, height: 18)
                         Text(url.lastPathComponent)
@@ -238,12 +329,8 @@ struct HUDCardView: View {
                     Color.gray
                 }
             }
-            // 点击切换 HEX → RGB → HSB
-            .onTapGesture {
-                colorFormatIndex = (colorFormatIndex + 1) % 3
-            }
         default:
-            Text(item.plainText ?? item.preview)
+            Text(displayText)
                 .font(.system(size: 13))
                 .lineLimit(textLineLimit(for: size))
                 .foregroundStyle(.primary)
@@ -254,21 +341,46 @@ struct HUDCardView: View {
     }
 
     private func resolvedURLs() -> [URL] {
-        BookmarkResolver.resolve(item.fileBookmarks)
+        let key = item.id as NSUUID
+        let count = item.fileBookmarks.count
+        if let cached = Self.resolvedURLCache.object(forKey: key), cached.bookmarkCount == count {
+            return cached.urls
+        }
+        let urls = BookmarkResolver.resolve(item.fileBookmarks)
+        Self.resolvedURLCache.setObject(ResolvedURLBox(bookmarkCount: count, urls: urls), forKey: key)
+        return urls
+    }
+}
+
+private final class ResolvedURLBox {
+    let bookmarkCount: Int
+    let urls: [URL]
+    init(bookmarkCount: Int, urls: [URL]) {
+        self.bookmarkCount = bookmarkCount
+        self.urls = urls
     }
 }
 
 private struct CheckerboardBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
     var squareSize: CGFloat = 9
+
+    private static let lightTile: Image = makeTile(
+        light: NSColor.white.withAlphaComponent(0.96),
+        dark: NSColor.black.withAlphaComponent(0.08)
+    )
+
+    private static let darkTile: Image = makeTile(
+        light: NSColor(white: 0.22, alpha: 1.0),
+        dark: NSColor(white: 0.16, alpha: 1.0)
+    )
 
     /// 进程级静态 tile —— 一次生成 2×2(18×18 像素)的棋盘图,所有卡片复用平铺。
     /// 比每帧用 SwiftUI Canvas 重建数百个 path 便宜两个数量级。
-    private static let tile: Image = {
+    private static func makeTile(light: NSColor, dark: NSColor) -> Image {
         let s = 9   // 单格像素
         let bmp = NSImage(size: NSSize(width: s * 2, height: s * 2))
         bmp.lockFocus()
-        let light = NSColor.white.withAlphaComponent(0.96)
-        let dark = NSColor.black.withAlphaComponent(0.08)
         light.setFill()
         NSRect(x: 0, y: 0, width: s, height: s).fill()
         NSRect(x: s, y: s, width: s, height: s).fill()
@@ -277,10 +389,10 @@ private struct CheckerboardBackground: View {
         NSRect(x: 0, y: s, width: s, height: s).fill()
         bmp.unlockFocus()
         return Image(nsImage: bmp)
-    }()
+    }
 
     var body: some View {
-        Self.tile
+        (colorScheme == .dark ? Self.darkTile : Self.lightTile)
             .resizable(resizingMode: .tile)
     }
 }

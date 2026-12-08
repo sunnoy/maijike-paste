@@ -65,8 +65,7 @@ final class ResizeHandleView: NSView {
         let startMouseY = NSEvent.mouseLocation.y
         let startHeight = window.frame.height
         let originY = window.frame.minY
-        let maxHeight = screen.frame.maxY - originY - 4  // 顶端不超出屏幕
-        NSLog("[Resize] DOWN startMouseY=\(startMouseY) startH=\(startHeight) originY=\(originY) maxH=\(maxHeight)")
+        let maxHeight = max(180, min(screen.visibleFrame.height, screen.visibleFrame.maxY - originY - 4))  // 顶端不越过菜单栏
 
         var keepGoing = true
         while keepGoing, let nextEvent = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
@@ -79,8 +78,6 @@ final class ResizeHandleView: NSView {
                 newFrame.origin.y = originY
                 newFrame.size.height = newHeight
                 window.setFrame(newFrame, display: true)
-                let actual = window.frame
-                NSLog("[Resize] DRAG dy=\(dy) newH=\(newHeight) actual=\(actual)")
                 onResize?(newHeight)
             case .leftMouseUp:
                 keepGoing = false
@@ -89,6 +86,5 @@ final class ResizeHandleView: NSView {
             }
         }
         UserDefaults.standard.set(window.frame.height, forKey: "hud.height")
-        NSLog("[Resize] UP saved=\(window.frame.height)")
     }
 }

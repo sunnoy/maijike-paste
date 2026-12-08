@@ -38,11 +38,8 @@ final class HotkeyCenter {
         KeyboardShortcuts.onKeyDown(for: .pasteStack) { [toggleStack] in
             toggleStack()
         }
-        KeyboardShortcuts.onKeyDown(for: .nextPinboard) { [cyclePinboard] in
-            cyclePinboard(true)
-        }
-        KeyboardShortcuts.onKeyDown(for: .previousPinboard) { [cyclePinboard] in
-            cyclePinboard(false)
-        }
+        // nextPinboard (⌘→) and previousPinboard (⌘←) are handled locally inside
+        // HUDWindowController when the HUD is active so system text navigation
+        // and browser back/forward are never hijacked globally.
     }
 }

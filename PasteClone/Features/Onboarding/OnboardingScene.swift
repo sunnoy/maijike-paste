@@ -361,16 +361,28 @@ private struct WelcomeAboardStep: View {
 enum OnboardingState {
     private static let key = "onboarding.completedVersion"
 
+    /// Compare only major.minor so patch bumps (bug fixes) do not re-trigger the 8-step wizard.
     static func shouldRun() -> Bool {
-        UserDefaults.standard.string(forKey: key) != currentVersion
+        guard let completed = UserDefaults.standard.string(forKey: key), !completed.isEmpty else {
+            return true
+        }
+        return majorMinor(of: completed) != currentMajorMinor
     }
 
     static func markComplete() {
-        UserDefaults.standard.set(currentVersion, forKey: key)
+        UserDefaults.standard.set(currentMajorMinor, forKey: key)
     }
 
-    private static var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    private static var currentMajorMinor: String {
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0"
+        return majorMinor(of: raw)
+    }
+
+    private static func majorMinor(of version: String) -> String {
+        let parts = version.split(separator: ".").prefix(2)
+        if parts.isEmpty { return "0.0" }
+        if parts.count == 1 { return "\(parts[0]).0" }
+        return "\(parts[0]).\(parts[1])"
     }
 }
 
